@@ -18444,7 +18444,10 @@ def main():
     # donc remplacée immédiatement au rerun.
     _css_hors_accueil = ""
     if st.session_state.get("pfc_rubrique") is not None:
-        _css_hors_accueil = ".st-key-pfc_cercle, .pfc-accueil-tete { display: none !important; }"
+        # Streamlit réutilise le bloc du cercle pour le 1er conteneur de la rubrique (bouton
+        # « ← Accueil ») : les tuiles périmées y restent, d'où le ciblage des tuiles elles-mêmes.
+        _css_hors_accueil = (".st-key-pfc_cercle, [class*='st-key-pfc_tuile_'], .stElementContainer:has(.pfc-centre), "
+                             ".stElementContainer:has(.pfc-accueil-tete) { display: none !important; }")
     st.markdown(
         "<style>" + _CSS_APP.replace("__FOND__", _fond_app_uri()) + _css_hors_accueil + "</style>",
         unsafe_allow_html=True,
