@@ -18438,8 +18438,15 @@ hr { border-color: var(--pfc-border) !important; margin: 1rem 0 !important; }
 def main():
     st.set_page_config(page_title="Paris FC - Centre de Formation Féminin", layout="wide")
 
+    # Hors accueil, le menu circulaire est masqué dès le début du rerun : sans cela ses
+    # tuiles (périmées, sans leur positionnement) restent empilées à gauche le temps
+    # que la rubrique se charge. Cette balise <style> est le 1er élément de la page,
+    # donc remplacée immédiatement au rerun.
+    _css_hors_accueil = ""
+    if st.session_state.get("pfc_rubrique") is not None:
+        _css_hors_accueil = ".st-key-pfc_cercle, .pfc-accueil-tete { display: none !important; }"
     st.markdown(
-        "<style>" + _CSS_APP.replace("__FOND__", _fond_app_uri()) + "</style>",
+        "<style>" + _CSS_APP.replace("__FOND__", _fond_app_uri()) + _css_hors_accueil + "</style>",
         unsafe_allow_html=True,
     )
 
