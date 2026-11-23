@@ -251,22 +251,6 @@ def _indiv_seance(perso, team_df, nom, gid):
     team_same = team_df[team_df["session_id"] == last["session_id"]]
 
     records, record_labels, debut = _records(perso)
-    ref_mode = st.radio("Référence du profil", ["Record match", "Moyenne séance"], horizontal=True,
-                        key="sv_ind_seance_ref")
-    if ref_mode == "Record match":
-        ref = pd.Series(records, dtype=float)
-        ref_label = "Record match"
-    else:
-        ref = team_same[[c for c in ALL_METRIC_COLS if c in team_same.columns]].mean()
-        ref_label = "Moyenne séance"
-
-    st.subheader("Profil détaillé")
-    if not ref.dropna().empty:
-        _aff(profile_bars_seance(last, ref, ref_label), "sv_ind_seance_profil")
-        st.caption(f"Base 100 = {ref_label} | séance entière (gris = non cumulable) | valeur brute au-dessus")
-    elif ref_mode == "Record match":
-        st.caption(f"Pas de match depuis le {debut.strftime('%d/%m/%Y')} : pas de record match pour servir de référence.")
-
     for col_ui, (cat_name, cat_metrics) in zip(st.columns(len(METRICS)), METRICS.items()):
         with col_ui:
             st.markdown(f"**{cat_name}**")
@@ -283,6 +267,22 @@ def _indiv_seance(perso, team_df, nom, gid):
                           border=True)
     st.caption(f"Δ = pourcentage du record personnel en match depuis le {debut.strftime('%d/%m/%Y')} "
                "| ? = valeur et match du record")
+    ref_mode = st.radio("Référence du profil", ["Record match", "Moyenne séance"], horizontal=True,
+                        key="sv_ind_seance_ref")
+    if ref_mode == "Record match":
+        ref = pd.Series(records, dtype=float)
+        ref_label = "Record match"
+    else:
+        ref = team_same[[c for c in ALL_METRIC_COLS if c in team_same.columns]].mean()
+        ref_label = "Moyenne séance"
+
+    st.subheader("Profil détaillé")
+    if not ref.dropna().empty:
+        _aff(profile_bars_seance(last, ref, ref_label), "sv_ind_seance_profil")
+        st.caption(f"Base 100 = {ref_label} | séance entière (gris = non cumulable) | valeur brute au-dessus")
+    elif ref_mode == "Record match":
+        st.caption(f"Pas de match depuis le {debut.strftime('%d/%m/%Y')} : pas de record match pour servir de référence.")
+
 
     semaine = perso[perso["session_date"].dt.date.between(lundi, lundi + timedelta(days=6))].sort_values("session_date")
     st.subheader(f"Séances du {lundi.strftime('%d/%m')} au {(lundi + timedelta(days=6)).strftime('%d/%m')}")
@@ -338,13 +338,13 @@ def _indiv_semaine(perso, team_df, nom, gid):
         pd.Series({c: df_prev4.groupby("week")[c].min().mean() for c in ALL_METRIC_COLS if c in AGG_MIN_COLS}),
         df_prev4[[c for c in ALL_METRIC_COLS if c in AGG_MEAN_COLS]].mean(),
     ]) if not df_prev4.empty else pd.Series(dtype=float)
+    _cartes_vs_equipe(cumul, team_cumul, avg_4w, "Moy. 4 sem. préc.")
+    st.caption("Δ = écart par rapport à la moyenne équipe | ? = moyenne sur les 4 semaines précédentes")
 
     st.subheader("Profil détaillé")
     _aff(profile_bars_stacked(df_week, cumul, team_cumul, "moyenne équipe"), "sv_ind_sem_profil")
     st.caption("Base 100 = moyenne équipe sur la même semaine | barres empilées par jour (gris = non cumulable) "
                "| valeur brute au-dessus de chaque barre")
-    _cartes_vs_equipe(cumul, team_cumul, avg_4w, "Moy. 4 sem. préc.")
-    st.caption("Δ = écart par rapport à la moyenne équipe | ? = moyenne sur les 4 semaines précédentes")
 
     st.subheader("Charge quotidienne")
     afficher_charge(charge_par_periode(df_week, "jour", collectives=False), "sv_ind_sem_jour", equipe=False)
@@ -414,14 +414,14 @@ def _indiv_periode(perso, team_df, nom, gid):
     k3.metric("Dist. moy.", f"{per['distance_m'].mean():.0f} m")
     k4.metric("Sprints moy.", f"{per['sprint_count'].mean():.1f}" if per["sprint_count"].notna().any() else "—")
 
-    st.subheader("Profil détaillé")
     team_p = team_df if tout else team_df[team_df["session_date"].between(pd.Timestamp(d0), pd.Timestamp(d1))]
     if not team_p.empty:
         cumul_p, team_cumul_p = _cumul(per), _cumul_equipe(team_p)
-        _aff(profile_bars(cumul_p, team_cumul_p, "moyenne équipe"), "sv_ind_p_profil")
-        st.caption("Base 100 = moyenne équipe sur la période | valeur brute sur chaque barre")
         _cartes_vs_equipe(cumul_p, team_cumul_p, team_cumul_p, "Moyenne équipe")
         st.caption("Cumul sur la période | Δ = écart par rapport à la moyenne équipe | ? = moyenne équipe")
+        st.subheader("Profil détaillé")
+        _aff(profile_bars(cumul_p, team_cumul_p, "moyenne équipe"), "sv_ind_p_profil")
+        st.caption("Base 100 = moyenne équipe sur la période | valeur brute sur chaque barre")
 
     st.subheader("Charge par jour ou semaine")
     gran = st.segmented_control("Granularité", ["Semaine", "Jour"], default="Semaine", required=True,
