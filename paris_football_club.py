@@ -9440,6 +9440,14 @@ def _run_initial_sync():
     st.cache_data.clear()
 
 
+def filtrer_dates_saison(df, debut, fin, col="DATE"):
+    """Lignes de `df` dont la date est dans [debut, fin] (df inchangé sans colonne date)."""
+    if not isinstance(df, pd.DataFrame) or df.empty or col not in df.columns:
+        return df
+    d = pd.to_datetime(df[col], errors="coerce")
+    return df[d.between(debut, fin)].copy()
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def collect_data(selected_season=None):
     """
@@ -9482,8 +9490,14 @@ def collect_data(selected_season=None):
         ]
 
     gps_raw = load_gps_raw(ref_set, alias_to_canon, tokenkey_to_canon, compact_to_canon, first_to_canons, last_to_canons)
-    gps_week = compute_gps_weekly_metrics(gps_raw)
     gps_match = load_gps_match(ref_set, alias_to_canon, tokenkey_to_canon, compact_to_canon, first_to_canons, last_to_canons)
+    # Saison choisie (« 2627 » = 01/07/2026 → 30/06/2027) : les GPS sont filtrés sur leurs
+    # dates (les noms de fichiers GPS ne portent pas la saison).
+    _s0, _s1 = _saison_date_range(selected_season)
+    if _s0 is not None:
+        _s1 = _s1 + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
+        gps_raw, gps_match = (filtrer_dates_saison(d, _s0, _s1) for d in (gps_raw, gps_match))
+    gps_week = compute_gps_weekly_metrics(gps_raw)
 
     # ======================================================
     # EDF (référentiel par poste)
@@ -16680,8 +16694,16 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
     if player_name:
         _sb.write(f"Joueuse associée : {player_name}")
 
+    # Saison en cours (juillet → juin) sélectionnée par défaut ; « Toutes les saisons »
+    # ou une saison passée se choisissent dans ce menu.
+    _t = date.today()
+    _a = _t.year if _t.month >= 7 else _t.year - 1
+    _saison_cours = f"{_a % 100:02d}{(_a + 1) % 100:02d}"
     saison_options = ["Toutes les saisons", "2425", "2526", "2627"]
-    selected_saison = _sb.selectbox("Saison", saison_options)
+    if _saison_cours not in saison_options:
+        saison_options.append(_saison_cours)
+    selected_saison = _sb.selectbox("Saison", saison_options, index=saison_options.index(_saison_cours),
+                                    key="sb_saison")
     # Rendre la saison accessible globalement dans tous les onglets
     st.session_state["selected_saison"] = selected_saison
 
