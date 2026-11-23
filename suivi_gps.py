@@ -296,6 +296,23 @@ def _indiv_seance(perso, team_df, nom, gid):
                     equipe=False, selected_cle=pd.Timestamp(selected_date))
 
 
+def _cartes_vs_equipe(cumul: pd.Series, team_cumul: pd.Series, aide: pd.Series, aide_label: str):
+    """Cartes par famille de métriques : cumul de la joueuse, écart à la moyenne équipe
+    (Δ) et valeur de référence `aide` dans l'info-bulle (?). Onglets Semaine et Période."""
+    for col_ui, (cat_name, cat_metrics) in zip(st.columns(len(METRICS)), METRICS.items()):
+        with col_ui:
+            st.markdown(f"**{cat_name}**")
+            for col_key, col_label in cat_metrics.items():
+                val, dec = cumul.get(col_key), _dec(col_key)
+                d_eq = (round(val - team_cumul[col_key], 1)
+                        if col_key in team_cumul and pd.notna(team_cumul[col_key]) and pd.notna(val) else None)
+                ref = aide.get(col_key) if col_key in aide and pd.notna(aide[col_key]) else None
+                st.metric(col_label, _fmt(val, dec),
+                          delta=f"{d_eq} vs équipe" if d_eq is not None else None,
+                          delta_color="inverse" if col_key in _INVERSE else "normal",
+                          help=f"{aide_label} : {ref:.{dec}f}" if ref is not None else None, border=True)
+
+
 def _indiv_semaine(perso, team_df, nom, gid):
     weeks = sorted(perso["week"].unique(), reverse=True)
     # Même sélecteur que la vue équipe : agenda hebdo (◀ / Aller au / ▶ / Dernière séance) ;
@@ -326,18 +343,7 @@ def _indiv_semaine(perso, team_df, nom, gid):
     _aff(profile_bars_stacked(df_week, cumul, team_cumul, "moyenne équipe"), "sv_ind_sem_profil")
     st.caption("Base 100 = moyenne équipe sur la même semaine | barres empilées par jour (gris = non cumulable) "
                "| valeur brute au-dessus de chaque barre")
-    for col_ui, (cat_name, cat_metrics) in zip(st.columns(len(METRICS)), METRICS.items()):
-        with col_ui:
-            st.markdown(f"**{cat_name}**")
-            for col_key, col_label in cat_metrics.items():
-                val, dec = cumul.get(col_key), _dec(col_key)
-                d_eq = (round(val - team_cumul[col_key], 1)
-                        if col_key in team_cumul and pd.notna(team_cumul[col_key]) and pd.notna(val) else None)
-                avg = avg_4w.get(col_key) if col_key in avg_4w and pd.notna(avg_4w[col_key]) else None
-                st.metric(col_label, _fmt(val, dec),
-                          delta=f"{d_eq} vs équipe" if d_eq is not None else None,
-                          delta_color="inverse" if col_key in _INVERSE else "normal",
-                          help=f"Moy. 4 sem. préc. : {avg:.{dec}f}" if avg is not None else None, border=True)
+    _cartes_vs_equipe(cumul, team_cumul, avg_4w, "Moy. 4 sem. préc.")
     st.caption("Δ = écart par rapport à la moyenne équipe | ? = moyenne sur les 4 semaines précédentes")
 
     st.subheader("Charge quotidienne")
@@ -411,8 +417,11 @@ def _indiv_periode(perso, team_df, nom, gid):
     st.subheader("Profil détaillé")
     team_p = team_df if tout else team_df[team_df["session_date"].between(pd.Timestamp(d0), pd.Timestamp(d1))]
     if not team_p.empty:
-        _aff(profile_bars(_cumul(per), _cumul_equipe(team_p), "moyenne équipe"), "sv_ind_p_profil")
+        cumul_p, team_cumul_p = _cumul(per), _cumul_equipe(team_p)
+        _aff(profile_bars(cumul_p, team_cumul_p, "moyenne équipe"), "sv_ind_p_profil")
         st.caption("Base 100 = moyenne équipe sur la période | valeur brute sur chaque barre")
+        _cartes_vs_equipe(cumul_p, team_cumul_p, team_cumul_p, "Moyenne équipe")
+        st.caption("Cumul sur la période | Δ = écart par rapport à la moyenne équipe | ? = moyenne équipe")
 
     st.subheader("Charge par jour ou semaine")
     gran = st.segmented_control("Granularité", ["Semaine", "Jour"], default="Semaine", required=True,
