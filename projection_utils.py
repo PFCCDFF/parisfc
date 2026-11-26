@@ -32,19 +32,20 @@ LIGNES = ["Gardiennes", "Défenseures", "Milieux", "Attaquantes"]
 NIVEAUX = ["Niveau 1", "Niveau 2", "Niveau 3"]
 VIGNETTES_PAR_POSTE = 5
 
-# Terrain 4-3-3 pointe basse (attaque en haut) : poste de l'app → (libellé, gauche %, haut %)
+# Terrain 4-3-3 pointe basse en paysage (attaque vers la droite) : poste de l'app →
+# (libellé, centre horizontal %, haut de la colonne de vignettes %)
 TERRAIN_433 = {
-    "Attaquante Excentrée Gauche": ("Ailière gauche", 16, 2),
-    "Attaquante": ("Avant-centre", 50, 2),
-    "Attaquante Excentrée Droit": ("Ailière droite", 84, 2),
-    "Milieu Offensive Gauche": ("Relayeuse gauche", 30, 22),
-    "Milieu Offensive Droit": ("Relayeuse droite", 70, 22),
-    "Milieu Défensif": ("Sentinelle", 50, 41),
-    "Latérale Gauche": ("Latérale gauche", 12, 58),
-    "Défenseure Centrale Gauche": ("Centrale gauche", 37.5, 61),
-    "Défenseure Centrale Droit": ("Centrale droite", 62.5, 61),
-    "Latérale Droit": ("Latérale droite", 88, 58),
-    "Gardienne de But": ("Gardienne", 50, 80),
+    "Gardienne de But": ("Gardienne", 9, 39),
+    "Latérale Gauche": ("Latérale gauche", 27, 1.5),
+    "Défenseure Centrale Gauche": ("Centrale gauche", 27, 26),
+    "Défenseure Centrale Droit": ("Centrale droite", 27, 51.5),
+    "Latérale Droit": ("Latérale droite", 27, 77),
+    "Milieu Défensif": ("Sentinelle", 45.5, 39),
+    "Milieu Offensive Gauche": ("Relayeuse gauche", 63.5, 13),
+    "Milieu Offensive Droit": ("Relayeuse droite", 63.5, 65),
+    "Attaquante Excentrée Gauche": ("Ailière gauche", 82.5, 3),
+    "Attaquante": ("Avant-centre", 82.5, 39),
+    "Attaquante Excentrée Droit": ("Ailière droite", 82.5, 75),
 }
 AGE_MAX_U19 = 19  # âge atteint dans l'année civile de fin de saison
 

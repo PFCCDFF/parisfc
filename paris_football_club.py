@@ -1175,9 +1175,12 @@ def render_projection(user_profile: str) -> None:
 
 
 def render_projection_terrain(df: pd.DataFrame, lib_saison: str) -> None:
-    """Projection → Visualisation : terrain 4-3-3 pointe basse, 5 vignettes par poste. Une
-    joueuse y figure dès qu'un niveau lui est attribué dans l'onglet Gestion (sortantes
-    exclues) ; vignette d'autant plus foncée que la joueuse est âgée."""
+    """Projection → Visualisation : terrain 4-3-3 pointe basse en paysage (attaque vers la
+    droite), 5 vignettes par poste. Une joueuse y figure dès qu'un niveau lui est attribué
+    dans l'onglet Gestion (sortantes exclues) ; vignette d'autant plus foncée que la joueuse
+    est âgée. Rendu dans un composant HTML (iframe) avec deux boutons : plein écran
+    (requestFullscreen) et export PNG (html2canvas, ~1920 px de large)."""
+    import streamlit.components.v1 as components
     import projection_utils as PU
     compo = PU.composition(df)
     _annees = [r["naissance"] for js in compo.values() for r in js if r["naissance"] is not None
@@ -1192,57 +1195,100 @@ def render_projection_terrain(df: pd.DataFrame, lib_saison: str) -> None:
                 r = js[i]
                 _a = None if r["naissance"] is None or pd.isna(r["naissance"]) else int(r["naissance"])
                 fond, txt = PU.teinte(_a, _vieille, _jeune)
-                _piste = " pj-piste" if r["statut"] in PU.PISTES else ""
+                _piste = " piste" if r["statut"] in PU.PISTES else ""
                 _vig.append(
-                    f"<div class='pj-vig{_piste}' style='background:{fond};color:{txt}' "
+                    f"<div class='vig{_piste}' style='background:{fond};color:{txt}' "
                     f"title='{_esc(r['joueuse'])} · {_esc(r['statut'])}'>"
-                    f"<span class='pj-nom'>{_esc(r['joueuse'])}</span>"
-                    f"<span class='pj-an'>{_a or '?'} · N{r['niveau'][-1]}</span></div>")
+                    f"<span class='nom'>{_esc(r['joueuse'])}</span>"
+                    f"<span class='an'>{_a or '?'} · N{r['niveau'][-1]}</span></div>")
             else:
-                _vig.append("<div class='pj-vig pj-vide'></div>")
-        _plus = (f"<div class='pj-plus'>+{len(js) - PU.VIGNETTES_PAR_POSTE} autre(s)</div>"
+                _vig.append("<div class='vig vide'></div>")
+        _plus = (f"<div class='plus'>+{len(js) - PU.VIGNETTES_PAR_POSTE} autre(s)</div>"
                  if len(js) > PU.VIGNETTES_PAR_POSTE else "")
-        _blocs.append(f"<div class='pj-poste' style='left:{gauche}%;top:{haut}%'>"
-                      f"<div class='pj-lib'>{_esc(libelle)}</div>{''.join(_vig)}{_plus}</div>")
-    _legende = (f"<div class='pj-leg'><span>Plus jeune{f' ({_jeune})' if _annees else ''}</span>"
-                "<span class='pj-grad'></span>"
-                f"<span>Plus âgée{f' ({_vieille})' if _annees else ''}</span>"
-                "<span class='pj-leg-piste'>pointillés = piste (à définir, incertaine, recrue ciblée)</span></div>")
-    st.markdown(f"""<style>
-.pj-terrain {{ position: relative; width: 100%; max-width: 1250px; margin: 0 auto; aspect-ratio: 80 / 100;
-  max-height: 1150px; min-height: 900px; border-radius: 14px; overflow: hidden;
-  background: repeating-linear-gradient(180deg, #2E7D46 0 9%, #2A7340 9% 18%); border: 2px solid rgba(255,255,255,0.7); }}
-.pj-ligne {{ position: absolute; border: 2px solid rgba(255,255,255,0.55); }}
-.pj-poste {{ position: absolute; transform: translateX(-50%); width: 23%; min-width: 118px; z-index: 2; }}
-.pj-lib {{ text-align: center; font-family: 'Inter', sans-serif; font-size: 11px; font-weight: 800; letter-spacing: .08em;
-  text-transform: uppercase; color: #FFFFFF; text-shadow: 0 1px 3px rgba(0,0,0,.6); margin-bottom: 4px; }}
-.pj-vig {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; height: 27px; padding: 0 8px;
-  margin-bottom: 4px; border-radius: 6px; font-family: 'Inter', sans-serif; font-size: 11.5px;
-  box-shadow: 0 1px 4px rgba(0,0,0,.35); overflow: hidden; }}
-.pj-nom {{ font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-.pj-an {{ font-size: 10.5px; font-weight: 600; opacity: .9; white-space: nowrap; }}
-.pj-piste {{ outline: 2px dashed rgba(255,255,255,.9); outline-offset: -2px; }}
-.pj-vide {{ background: rgba(255,255,255,0.10); border: 1px dashed rgba(255,255,255,0.45); box-shadow: none; }}
-.pj-plus {{ text-align: center; font-size: 10.5px; color: #FFFFFF; font-weight: 700; }}
-.pj-leg {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: center; margin: 10px 0 2px;
-  font-size: 12px; color: var(--pfc-muted, #9FB3D1); }}
-.pj-grad {{ width: 160px; height: 12px; border-radius: 6px; background: linear-gradient(90deg, #C6E9FA, #08204E); }}
-.pj-leg-piste {{ flex-basis: 100%; text-align: center; }}
-</style>
-<div class='pj-terrain'>
-  <div class='pj-ligne' style='left:-2px;right:-2px;top:50%;height:0;border-width:2px 0 0 0'></div>
-  <div class='pj-ligne' style='left:50%;top:50%;width:18%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%'></div>
-  <div class='pj-ligne' style='left:22%;right:22%;top:-2px;height:14%;border-top:none'></div>
-  <div class='pj-ligne' style='left:22%;right:22%;bottom:-2px;height:14%;border-bottom:none'></div>
+        _blocs.append(f"<div class='poste' style='left:{gauche}%;top:{haut}%'>"
+                      f"<div class='lib'>{_esc(libelle)}</div>{''.join(_vig)}{_plus}</div>")
+    _ages = (f"<span>Plus jeune ({_jeune})</span><span class='grad'></span><span>Plus âgée ({_vieille})</span>"
+             if _annees else "<span>Plus jeune</span><span class='grad'></span><span>Plus âgée</span>")
+    _titre = f"Projection {lib_saison} · 4-3-3"
+    _fichier = f"projection_{lib_saison.replace('-', '_')}.png"
+    _html = f"""<!doctype html><html><head><meta charset="utf-8">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<style>
+* {{ box-sizing: border-box; }}
+body {{ margin: 0; background: transparent; font-family: Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; }}
+.barre {{ display: flex; gap: 8px; justify-content: flex-end; margin: 0 0 8px; }}
+.barre button {{ border-radius: 999px; padding: 6px 14px; border: 1px solid rgba(31,168,224,.6); background: transparent;
+  color: #1FA8E0; font: 700 12px Inter, sans-serif; letter-spacing: .06em; text-transform: uppercase; cursor: pointer; }}
+.barre button:hover {{ background: #1FA8E0; color: #061A40; }}
+#scene {{ background: #061A40; padding: 14px 16px 12px; border-radius: 14px; max-width: 1120px; margin: 0 auto; }}
+#scene:fullscreen {{ max-width: none; }}
+#scene:fullscreen {{ display: flex; flex-direction: column; justify-content: center; align-items: center;
+  border-radius: 0; padding: 1.5vh 2vw; }}
+#scene:fullscreen .cadre {{ width: min(96vw, calc((100vh - 9vh) * 1.5)); }}
+.titre {{ color: #FFFFFF; font: 800 1.5cqw Inter, sans-serif; letter-spacing: .03em; margin-bottom: .8cqw; }}
+.cadre {{ width: 100%; container-type: inline-size; }}
+.terrain {{ position: relative; width: 100%; aspect-ratio: 3 / 2; border-radius: 1cqw; overflow: hidden;
+  background: #2E7D46; border: .2cqw solid rgba(255,255,255,.75); }}
+.bande {{ position: absolute; top: 0; bottom: 0; width: 10%; background: #28703F; }}
+.ligne {{ position: absolute; border: .17cqw solid rgba(255,255,255,.55); }}
+.poste {{ position: absolute; transform: translateX(-50%); width: 17.4%; z-index: 2; }}
+.lib {{ text-align: center; font-size: .82cqw; font-weight: 800; letter-spacing: .08em; text-transform: uppercase;
+  color: #FFFFFF; text-shadow: 0 .08cqw .25cqw rgba(0,0,0,.6); margin-bottom: .3cqw; }}
+.vig {{ display: flex; justify-content: space-between; align-items: center; gap: .4cqw; height: 2.05cqw;
+  padding: 0 .45cqw; margin-bottom: .3cqw; border-radius: .45cqw; font-size: .8cqw; border: .13cqw solid transparent;
+  box-shadow: 0 .08cqw .3cqw rgba(0,0,0,.35); overflow: hidden; }}
+.nom {{ font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.an {{ font-size: .72cqw; font-weight: 600; opacity: .9; white-space: nowrap; }}
+.piste {{ border: .13cqw dashed rgba(255,255,255,.95); }}
+.vide {{ background: rgba(255,255,255,.10); border: .08cqw dashed rgba(255,255,255,.45); box-shadow: none; }}
+.plus {{ text-align: center; font-size: .78cqw; color: #FFFFFF; font-weight: 700; }}
+.leg {{ display: flex; flex-wrap: wrap; align-items: center; gap: .8cqw; justify-content: center; margin-top: .8cqw;
+  font-size: .9cqw; color: #9FB3D1; }}
+.grad {{ width: 12cqw; height: .9cqw; border-radius: .45cqw; background: linear-gradient(90deg, #C6E9FA, #08204E); }}
+.sep {{ opacity: .5; }}
+</style></head><body>
+<div class="barre"><button onclick="pleinEcran()">⛶ Plein écran</button>
+<button onclick="exporter()">📥 Télécharger l'image</button></div>
+<div id="scene"><div class="cadre">
+<div class="titre">{_esc(_titre)}</div>
+<div class="terrain">
+  {"".join(f'<div class="bande" style="left:{i * 20 + 10}%"></div>' for i in range(5))}
+  <div class="ligne" style="top:-1%;bottom:-1%;left:50%;width:0;border-width:0 0 0 .17cqw"></div>
+  <div class="ligne" style="left:50%;top:50%;height:22%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%"></div>
+  <div class="ligne" style="left:-1%;top:22%;bottom:22%;width:15%;border-left:none"></div>
+  <div class="ligne" style="right:-1%;top:22%;bottom:22%;width:15%;border-right:none"></div>
   {''.join(_blocs)}
-</div>{_legende}""", unsafe_allow_html=True)
+</div>
+<div class="leg">{_ages}<span class="sep">|</span><span>Bordure en pointillés = piste (à définir, incertaine, recrue ciblée)</span>
+<span class="sep">|</span><span>N1 / N2 / N3 = niveau</span></div>
+</div></div>
+<script>
+function pleinEcran() {{
+  const el = document.getElementById("scene");
+  if (document.fullscreenElement) {{ document.exitFullscreen(); }}
+  else if (el.requestFullscreen) {{ el.requestFullscreen(); }}
+}}
+function exporter() {{
+  const el = document.getElementById("scene");
+  if (typeof html2canvas === "undefined") {{ alert("Export indisponible (bibliothèque non chargée)."); return; }}
+  html2canvas(el, {{ scale: Math.max(2, 1920 / el.offsetWidth), backgroundColor: "#061A40", useCORS: true }})
+    .then(c => {{ const a = document.createElement("a"); a.download = {json.dumps(_fichier)};
+                 a.href = c.toDataURL("image/png"); a.click(); }});
+}}
+function hauteur() {{
+  const h = document.documentElement.scrollHeight;
+  window.parent.postMessage({{ isStreamlitMessage: true, type: "streamlit:setFrameHeight", height: h }}, "*");
+}}
+window.addEventListener("load", hauteur); window.addEventListener("resize", hauteur);
+</script></body></html>"""
+    components.html(_html, height=905, scrolling=False)
     _n = sum(len(v) for v in compo.values())
     if not _n:
         st.info(f"Terrain vide : attribuer un niveau (1, 2 ou 3) aux joueuses dans l'onglet Gestion pour "
                 f"les placer sur le terrain {lib_saison}.")
     else:
         st.caption(f"{_n} joueuse(s) placée(s) · triées par niveau puis de la plus âgée à la plus jeune · "
-                   "N1/N2/N3 = niveau · les sortantes (Monte en Seniors, Prêt, Départ) ne sont pas affichées.")
+                   "les sortantes (Monte en Seniors, Prêt, Départ) ne sont pas affichées.")
 
 
 def render_kine_import(df_kine: pd.DataFrame, user_profile: str) -> None:
