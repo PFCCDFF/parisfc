@@ -29,6 +29,23 @@ COULEURS_STATUT = {
 }
 
 LIGNES = ["Gardiennes", "Défenseures", "Milieux", "Attaquantes"]
+NIVEAUX = ["Niveau 1", "Niveau 2", "Niveau 3"]
+VIGNETTES_PAR_POSTE = 5
+
+# Terrain 4-3-3 pointe basse (attaque en haut) : poste de l'app → (libellé, gauche %, haut %)
+TERRAIN_433 = {
+    "Attaquante Excentrée Gauche": ("Ailière gauche", 16, 2),
+    "Attaquante": ("Avant-centre", 50, 2),
+    "Attaquante Excentrée Droit": ("Ailière droite", 84, 2),
+    "Milieu Offensive Gauche": ("Relayeuse gauche", 30, 22),
+    "Milieu Offensive Droit": ("Relayeuse droite", 70, 22),
+    "Milieu Défensif": ("Sentinelle", 50, 41),
+    "Latérale Gauche": ("Latérale gauche", 12, 58),
+    "Défenseure Centrale Gauche": ("Centrale gauche", 37.5, 61),
+    "Défenseure Centrale Droit": ("Centrale droite", 62.5, 61),
+    "Latérale Droit": ("Latérale droite", 88, 58),
+    "Gardienne de But": ("Gardienne", 50, 80),
+}
 AGE_MAX_U19 = 19  # âge atteint dans l'année civile de fin de saison
 
 
@@ -114,6 +131,7 @@ def tableau_projection(effectif: list, fiches: dict, enregistrees: pd.DataFrame,
             "naissance": annee_naissance(f.get("ddn")),
             "poste": s.get("poste") or f.get("poste1") or "",
             "statut": s.get("statut") or A_DEFINIR,
+            "niveau": s.get("niveau") or "",
             "commentaire": s.get("commentaire") or "",
         })
     for nom, s in sorted(sauv.items()):
@@ -122,9 +140,9 @@ def tableau_projection(effectif: list, fiches: dict, enregistrees: pd.DataFrame,
             "joueuse": nom, "recrue": bool(s.get("recrue")),
             "naissance": annee_naissance(s.get("annee_naissance")),
             "poste": s.get("poste") or "", "statut": s.get("statut") or A_DEFINIR,
-            "commentaire": s.get("commentaire") or "",
+            "niveau": s.get("niveau") or "", "commentaire": s.get("commentaire") or "",
         })
-    df = pd.DataFrame(rows, columns=["joueuse", "recrue", "naissance", "poste", "statut", "commentaire"])
+    df = pd.DataFrame(rows, columns=["joueuse", "recrue", "naissance", "poste", "statut", "niveau", "commentaire"])
     df["categorie"] = [categorie_age(a, code) for a in df["naissance"]]
     df["annee_u19"] = [annee_u19(a, code) for a in df["naissance"]]
     df["ligne"] = df["poste"].map(ligne_poste)
@@ -171,6 +189,7 @@ def lignes_supabase(df: pd.DataFrame, code: str, maj_par: str = "") -> list[dict
         rows.append({
             "saison": str(code), "joueuse": nom,
             "statut": r.get("statut") or A_DEFINIR,
+            "niveau": (str(r.get("niveau") or "").strip() or None),
             "poste": (str(r.get("poste") or "").strip() or None),
             "commentaire": (str(r.get("commentaire") or "").strip() or None),
             "recrue": bool(r.get("recrue")),
@@ -178,3 +197,31 @@ def lignes_supabase(df: pd.DataFrame, code: str, maj_par: str = "") -> list[dict
             "maj_par": maj_par or None,
         })
     return rows
+
+
+# ── Visualisation : terrain 4-3-3 ──────────────────────────────────────────
+
+def composition(df: pd.DataFrame) -> dict:
+    """{poste: [joueuses…]} pour le terrain : joueuses avec un niveau renseigné et non
+    sortantes, triées par niveau (1 d'abord) puis de la plus âgée à la plus jeune."""
+    out = {p: [] for p in TERRAIN_433}
+    if df is None or df.empty:
+        return out
+    d = df[df["niveau"].isin(NIVEAUX) & ~df["statut"].isin(SORTANTES) & df["poste"].isin(TERRAIN_433)].copy()
+    d["_n"] = d["niveau"].map(NIVEAUX.index)
+    d["_a"] = d["naissance"].fillna(9999)
+    for r in d.sort_values(["_n", "_a", "joueuse"]).to_dict("records"):
+        out[r["poste"]].append(r)
+    return out
+
+
+def teinte(annee: Optional[int], plus_vieille: int, plus_jeune: int) -> tuple[str, str]:
+    """(fond, texte) d'une vignette : plus la joueuse est âgée, plus le fond est foncé
+    (bleu clair → bleu nuit). Année inconnue : gris."""
+    if annee is None or pd.isna(annee):
+        return "#B8C2D1", "#0B1F3F"
+    clair, fonce = (198, 233, 250), (8, 32, 78)
+    t = 1.0 if plus_jeune == plus_vieille else (plus_jeune - annee) / (plus_jeune - plus_vieille)
+    t = min(max(t, 0.0), 1.0)
+    rgb = tuple(round(c + (f - c) * t) for c, f in zip(clair, fonce))
+    return "#%02X%02X%02X" % rgb, ("#FFFFFF" if t >= 0.45 else "#0B1F3F")

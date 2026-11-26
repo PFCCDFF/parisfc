@@ -79,5 +79,43 @@ class TestTableau(unittest.TestCase):
         self.assertIsNone(a["commentaire"])
 
 
+class TestTerrain(unittest.TestCase):
+    def test_terrain_433(self):
+        self.assertEqual(len(P.TERRAIN_433), 11)
+        self.assertTrue(set(P.TERRAIN_433) <= set([
+            "Gardienne de But", "Défenseure Centrale Droit", "Défenseure Centrale Gauche", "Latérale Droit",
+            "Latérale Gauche", "Milieu Défensif", "Milieu Offensive Droit", "Milieu Offensive Gauche",
+            "Attaquante", "Attaquante Excentrée Droit", "Attaquante Excentrée Gauche"]))
+
+    def test_composition(self):
+        df = pd.DataFrame([
+            {"joueuse": "J3", "naissance": 2010, "poste": "Attaquante", "statut": "Reste", "niveau": "Niveau 2"},
+            {"joueuse": "J1", "naissance": 2009, "poste": "Attaquante", "statut": "Reste", "niveau": "Niveau 1"},
+            {"joueuse": "J2", "naissance": 2008, "poste": "Attaquante", "statut": "Incertaine", "niveau": "Niveau 2"},
+            {"joueuse": "X", "naissance": 2008, "poste": "Attaquante", "statut": "Départ", "niveau": "Niveau 1"},
+            {"joueuse": "Y", "naissance": 2008, "poste": "Attaquante", "statut": "Reste", "niveau": ""},
+        ])
+        c = P.composition(df)
+        self.assertEqual([r["joueuse"] for r in c["Attaquante"]], ["J1", "J2", "J3"])
+        self.assertEqual(c["Gardienne de But"], [])
+
+    def test_teinte(self):
+        vieille, _ = P.teinte(2007, 2007, 2011)
+        jeune, _ = P.teinte(2011, 2007, 2011)
+        milieu, _ = P.teinte(2009, 2007, 2011)
+        lum = lambda h: sum(int(h[i:i + 2], 16) for i in (1, 3, 5))
+        self.assertLess(lum(vieille), lum(milieu))
+        self.assertLess(lum(milieu), lum(jeune))
+        self.assertEqual(P.teinte(None, 2007, 2011)[0], "#B8C2D1")
+        self.assertEqual(P.teinte(2009, 2009, 2009)[1], "#FFFFFF")
+
+    def test_niveau_enregistre(self):
+        enr = pd.DataFrame([{"saison": "2728", "joueuse": "A", "statut": "Reste", "niveau": "Niveau 1",
+                             "poste": None, "commentaire": None, "recrue": False, "annee_naissance": None}])
+        df = P.tableau_projection(["A"], {"A": {"ddn": "2009", "poste1": "Attaquante"}}, enr, "2728")
+        self.assertEqual(df["niveau"].iloc[0], "Niveau 1")
+        self.assertEqual(P.lignes_supabase(df, "2728")[0]["niveau"], "Niveau 1")
+
+
 if __name__ == "__main__":
     unittest.main()

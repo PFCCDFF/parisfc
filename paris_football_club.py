@@ -1071,97 +1071,178 @@ def render_projection(user_profile: str) -> None:
     _fiches = {n: get_player_demographics(n) for n in _effectif}
     df = PU.tableau_projection(_effectif, _fiches, _enr, _code)
 
-    # ── Synthèse ──────────────────────────────────────────────────────────
-    _syn = PU.synthese(df)
-    m1, m2, m3 = st.columns(3)
-    m1.metric(f"Effectif {_lib} (présentes)", _syn["presentes"], help="Statut « Reste » ou « Recrue signée »")
-    m2.metric("Pistes / à trancher", _syn["pistes"], help="« À définir », « Incertaine », « Recrue ciblée »")
-    m3.metric("Sortantes", _syn["sortantes"], help="« Monte en Seniors », « Prêt », « Départ »")
-    for _al in PU.alertes(df):
-        st.warning(_al)
+    _tab_gestion, _tab_visu = st.tabs(["🗂️ Gestion", "⚽ Visualisation"])
+    with _tab_visu:
+        render_projection_terrain(df, _lib)
+    with _tab_gestion:
+        # ── Synthèse ──────────────────────────────────────────────────────────
+        _syn = PU.synthese(df)
+        m1, m2, m3 = st.columns(3)
+        m1.metric(f"Effectif {_lib} (présentes)", _syn["presentes"], help="Statut « Reste » ou « Recrue signée »")
+        m2.metric("Pistes / à trancher", _syn["pistes"], help="« À définir », « Incertaine », « Recrue ciblée »")
+        m3.metric("Sortantes", _syn["sortantes"], help="« Monte en Seniors », « Prêt », « Départ »")
+        for _al in PU.alertes(df):
+            st.warning(_al)
 
-    _cols = st.columns(len(PU.LIGNES))
-    for _col, _ligne in zip(_cols, PU.LIGNES):
-        with _col:
-            _c = _syn["par_ligne"][_ligne]
-            st.markdown(f"**{_ligne}** · {_c['presentes']} présente(s)"
-                        + (f" · {_c['pistes']} piste(s)" if _c["pistes"] else ""))
-            _d = df[df["ligne"] == _ligne].copy()
-            _d["_o"] = _d["statut"].map(lambda x: 0 if x in PU.PRESENTES else 1 if x in PU.PISTES else 2)
-            _cartes = []
-            for r in _d.sort_values(["_o", "joueuse"]).itertuples():
-                _coul = PU.COULEURS_STATUT.get(r.statut, "#8A9BB8")
-                _barre = "opacity:0.55;" if r.statut in PU.SORTANTES else ""
-                _cat = f"{r.categorie}" + (f" · {r.annee_u19}" if r.annee_u19 else "") if r.categorie else "âge ?"
-                _cartes.append(
-                    f"<div style='border-left:4px solid {_coul};background:rgba(12,40,92,0.55);border-radius:8px;"
-                    f"padding:6px 10px;margin-bottom:6px;{_barre}'>"
-                    f"<div style='font-weight:700;font-size:13px'>{_esc(r.joueuse)}</div>"
-                    f"<div style='font-size:11.5px;color:#9FB3D1'>{_esc(r.poste or '—')} · {_esc(_cat)}</div>"
-                    f"<div style='font-size:11.5px;color:{_coul};font-weight:600'>{_esc(r.statut)}</div></div>")
-            st.markdown("".join(_cartes) or "<div style='color:#9FB3D1;font-size:12px'>Aucune joueuse</div>",
-                        unsafe_allow_html=True)
-    _sans = df[df["ligne"] == ""]
-    if not _sans.empty:
-        st.caption("Sans poste renseigné : " + ", ".join(_sans["joueuse"]))
+        _cols = st.columns(len(PU.LIGNES))
+        for _col, _ligne in zip(_cols, PU.LIGNES):
+            with _col:
+                _c = _syn["par_ligne"][_ligne]
+                st.markdown(f"**{_ligne}** · {_c['presentes']} présente(s)"
+                            + (f" · {_c['pistes']} piste(s)" if _c["pistes"] else ""))
+                _d = df[df["ligne"] == _ligne].copy()
+                _d["_o"] = _d["statut"].map(lambda x: 0 if x in PU.PRESENTES else 1 if x in PU.PISTES else 2)
+                _cartes = []
+                for r in _d.sort_values(["_o", "joueuse"]).itertuples():
+                    _coul = PU.COULEURS_STATUT.get(r.statut, "#8A9BB8")
+                    _barre = "opacity:0.55;" if r.statut in PU.SORTANTES else ""
+                    _cat = f"{r.categorie}" + (f" · {r.annee_u19}" if r.annee_u19 else "") if r.categorie else "âge ?"
+                    _cartes.append(
+                        f"<div style='border-left:4px solid {_coul};background:rgba(12,40,92,0.55);border-radius:8px;"
+                        f"padding:6px 10px;margin-bottom:6px;{_barre}'>"
+                        f"<div style='font-weight:700;font-size:13px'>{_esc(r.joueuse)}</div>"
+                        f"<div style='font-size:11.5px;color:#9FB3D1'>{_esc(r.poste or '—')} · {_esc(_cat)}</div>"
+                        f"<div style='font-size:11.5px;color:{_coul};font-weight:600'>{_esc(r.statut)}</div></div>")
+                st.markdown("".join(_cartes) or "<div style='color:#9FB3D1;font-size:12px'>Aucune joueuse</div>",
+                            unsafe_allow_html=True)
+        _sans = df[df["ligne"] == ""]
+        if not _sans.empty:
+            st.caption("Sans poste renseigné : " + ", ".join(_sans["joueuse"]))
 
-    # ── Saisie ────────────────────────────────────────────────────────────
-    st.markdown(f"#### Statut projeté pour {_lib}")
-    st.caption("Modifier le statut, le poste ou le commentaire puis enregistrer. Les joueuses de l'Effectif "
-               "sont listées automatiquement ; les recrues s'ajoutent en dessous.")
-    _ed_src = df[["joueuse", "recrue", "naissance", "categorie", "poste", "statut", "commentaire"]].copy()
-    _ed_src["supprimer"] = False
-    _ed = st.data_editor(
-        _ed_src, hide_index=True, width="stretch", key=f"proj_editor_{_code}",
-        disabled=["joueuse", "recrue", "naissance", "categorie"],
-        column_config={
-            "joueuse": st.column_config.TextColumn("Joueuse"),
-            "recrue": st.column_config.CheckboxColumn("Recrue", width="small"),
-            "naissance": st.column_config.NumberColumn("Née en", format="%d", width="small"),
-            "categorie": st.column_config.TextColumn(f"Catégorie {_lib}", width="small"),
-            "poste": st.column_config.SelectboxColumn("Poste", options=POSTES_JOUEUSES),
-            "statut": st.column_config.SelectboxColumn("Statut projeté", options=PU.STATUTS, required=True),
-            "commentaire": st.column_config.TextColumn("Commentaire", width="large"),
-            "supprimer": st.column_config.CheckboxColumn("🗑️", help="Retirer une recrue de la projection",
-                                                         width="small"),
-        },
-    )
-    if st.button("💾 Enregistrer la projection", type="primary", key="proj_save"):
-        _a_suppr = _ed[_ed["supprimer"] & _ed["recrue"]]
-        _ok = all(supprimer_projection(_code, n) for n in _a_suppr["joueuse"])
-        _err = enregistrer_projection(PU.lignes_supabase(_ed[~(_ed["supprimer"] & _ed["recrue"])],
-                                                         _code, str(user_profile)))
-        if _err or not _ok:
-            st.error(f"Enregistrement incomplet : {_err or 'suppression impossible'}")
-        else:
-            st.success("Projection enregistrée.")
-            st.rerun()
+        # ── Saisie ────────────────────────────────────────────────────────────
+        st.markdown(f"#### Statut projeté pour {_lib}")
+        st.caption("Modifier le statut, le poste, le niveau ou le commentaire puis enregistrer. Les joueuses de "
+                   "l'Effectif sont listées automatiquement ; les recrues s'ajoutent en dessous. Le niveau place "
+                   "la joueuse sur le terrain de l'onglet Visualisation.")
+        _ed_src = df[["joueuse", "recrue", "naissance", "categorie", "poste", "statut", "niveau",
+                      "commentaire"]].copy()
+        _ed_src["supprimer"] = False
+        _ed = st.data_editor(
+            _ed_src, hide_index=True, width="stretch", key=f"proj_editor_{_code}",
+            disabled=["joueuse", "recrue", "naissance", "categorie"],
+            column_config={
+                "joueuse": st.column_config.TextColumn("Joueuse"),
+                "recrue": st.column_config.CheckboxColumn("Recrue", width="small"),
+                "naissance": st.column_config.NumberColumn("Née en", format="%d", width="small"),
+                "categorie": st.column_config.TextColumn(f"Catégorie {_lib}", width="small"),
+                "poste": st.column_config.SelectboxColumn("Poste", options=POSTES_JOUEUSES),
+                "statut": st.column_config.SelectboxColumn("Statut projeté", options=PU.STATUTS, required=True),
+                "niveau": st.column_config.SelectboxColumn(
+                    "Niveau", options=PU.NIVEAUX, width="small",
+                    help="Place la joueuse sur le terrain de l'onglet Visualisation (vide = pas sur le terrain)"),
+                "commentaire": st.column_config.TextColumn("Commentaire", width="large"),
+                "supprimer": st.column_config.CheckboxColumn("🗑️", help="Retirer une recrue de la projection",
+                                                             width="small"),
+            },
+        )
+        if st.button("💾 Enregistrer la projection", type="primary", key="proj_save"):
+            _a_suppr = _ed[_ed["supprimer"] & _ed["recrue"]]
+            _ok = all(supprimer_projection(_code, n) for n in _a_suppr["joueuse"])
+            _err = enregistrer_projection(PU.lignes_supabase(_ed[~(_ed["supprimer"] & _ed["recrue"])],
+                                                             _code, str(user_profile)))
+            if _err or not _ok:
+                st.error(f"Enregistrement incomplet : {_err or 'suppression impossible'}")
+            else:
+                st.success("Projection enregistrée.")
+                st.rerun()
 
-    with st.expander("➕ Ajouter une recrue"):
-        with st.form("proj_recrue_form", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            _nom = c1.text_input("Nom Prénom")
-            _nais = c2.number_input("Année de naissance", min_value=1990, max_value=2020,
-                                    value=PU.annee_debut(_code) - 17, step=1)
-            c3, c4 = st.columns(2)
-            _poste = c3.selectbox("Poste", POSTES_JOUEUSES)
-            _stat = c4.selectbox("Statut", PU.STATUTS_RECRUE)
-            _com = st.text_input("Commentaire (club actuel, contact…)")
-            if st.form_submit_button("Ajouter"):
-                _nom = " ".join(_nom.split())
-                if not _nom:
-                    st.error("Indiquer le nom de la recrue.")
-                elif _nom in set(df["joueuse"]):
-                    st.error(f"{_nom} est déjà dans la projection {_lib}.")
-                else:
-                    _err = enregistrer_projection(PU.lignes_supabase(pd.DataFrame([{
-                        "joueuse": _nom, "recrue": True, "naissance": int(_nais), "poste": _poste,
-                        "statut": _stat, "commentaire": _com}]), _code, str(user_profile)))
-                    if _err:
-                        st.error(_err)
+        with st.expander("➕ Ajouter une recrue"):
+            with st.form("proj_recrue_form", clear_on_submit=True):
+                c1, c2 = st.columns(2)
+                _nom = c1.text_input("Nom Prénom")
+                _nais = c2.number_input("Année de naissance", min_value=1990, max_value=2020,
+                                        value=PU.annee_debut(_code) - 17, step=1)
+                c3, c4, c5 = st.columns(3)
+                _poste = c3.selectbox("Poste", POSTES_JOUEUSES)
+                _stat = c4.selectbox("Statut", PU.STATUTS_RECRUE)
+                _niv = c5.selectbox("Niveau", [""] + PU.NIVEAUX, format_func=lambda x: x or "—")
+                _com = st.text_input("Commentaire (club actuel, contact…)")
+                if st.form_submit_button("Ajouter"):
+                    _nom = " ".join(_nom.split())
+                    if not _nom:
+                        st.error("Indiquer le nom de la recrue.")
+                    elif _nom in set(df["joueuse"]):
+                        st.error(f"{_nom} est déjà dans la projection {_lib}.")
                     else:
-                        st.success(f"{_nom} ajoutée.")
-                        st.rerun()
+                        _err = enregistrer_projection(PU.lignes_supabase(pd.DataFrame([{
+                            "joueuse": _nom, "recrue": True, "naissance": int(_nais), "poste": _poste,
+                            "statut": _stat, "niveau": _niv, "commentaire": _com}]), _code, str(user_profile)))
+                        if _err:
+                            st.error(_err)
+                        else:
+                            st.success(f"{_nom} ajoutée.")
+                            st.rerun()
+
+
+def render_projection_terrain(df: pd.DataFrame, lib_saison: str) -> None:
+    """Projection → Visualisation : terrain 4-3-3 pointe basse, 5 vignettes par poste. Une
+    joueuse y figure dès qu'un niveau lui est attribué dans l'onglet Gestion (sortantes
+    exclues) ; vignette d'autant plus foncée que la joueuse est âgée."""
+    import projection_utils as PU
+    compo = PU.composition(df)
+    _annees = [r["naissance"] for js in compo.values() for r in js if r["naissance"] is not None
+               and not pd.isna(r["naissance"])]
+    _vieille, _jeune = (int(min(_annees)), int(max(_annees))) if _annees else (0, 0)
+    _blocs = []
+    for poste, (libelle, gauche, haut) in PU.TERRAIN_433.items():
+        js = compo.get(poste, [])
+        _vig = []
+        for i in range(PU.VIGNETTES_PAR_POSTE):
+            if i < len(js):
+                r = js[i]
+                _a = None if r["naissance"] is None or pd.isna(r["naissance"]) else int(r["naissance"])
+                fond, txt = PU.teinte(_a, _vieille, _jeune)
+                _piste = " pj-piste" if r["statut"] in PU.PISTES else ""
+                _vig.append(
+                    f"<div class='pj-vig{_piste}' style='background:{fond};color:{txt}' "
+                    f"title='{_esc(r['joueuse'])} · {_esc(r['statut'])}'>"
+                    f"<span class='pj-nom'>{_esc(r['joueuse'])}</span>"
+                    f"<span class='pj-an'>{_a or '?'} · N{r['niveau'][-1]}</span></div>")
+            else:
+                _vig.append("<div class='pj-vig pj-vide'></div>")
+        _plus = (f"<div class='pj-plus'>+{len(js) - PU.VIGNETTES_PAR_POSTE} autre(s)</div>"
+                 if len(js) > PU.VIGNETTES_PAR_POSTE else "")
+        _blocs.append(f"<div class='pj-poste' style='left:{gauche}%;top:{haut}%'>"
+                      f"<div class='pj-lib'>{_esc(libelle)}</div>{''.join(_vig)}{_plus}</div>")
+    _legende = (f"<div class='pj-leg'><span>Plus jeune{f' ({_jeune})' if _annees else ''}</span>"
+                "<span class='pj-grad'></span>"
+                f"<span>Plus âgée{f' ({_vieille})' if _annees else ''}</span>"
+                "<span class='pj-leg-piste'>pointillés = piste (à définir, incertaine, recrue ciblée)</span></div>")
+    st.markdown(f"""<style>
+.pj-terrain {{ position: relative; width: 100%; max-width: 1250px; margin: 0 auto; aspect-ratio: 80 / 100;
+  max-height: 1150px; min-height: 900px; border-radius: 14px; overflow: hidden;
+  background: repeating-linear-gradient(180deg, #2E7D46 0 9%, #2A7340 9% 18%); border: 2px solid rgba(255,255,255,0.7); }}
+.pj-ligne {{ position: absolute; border: 2px solid rgba(255,255,255,0.55); }}
+.pj-poste {{ position: absolute; transform: translateX(-50%); width: 23%; min-width: 118px; z-index: 2; }}
+.pj-lib {{ text-align: center; font-family: 'Inter', sans-serif; font-size: 11px; font-weight: 800; letter-spacing: .08em;
+  text-transform: uppercase; color: #FFFFFF; text-shadow: 0 1px 3px rgba(0,0,0,.6); margin-bottom: 4px; }}
+.pj-vig {{ display: flex; justify-content: space-between; align-items: center; gap: 6px; height: 27px; padding: 0 8px;
+  margin-bottom: 4px; border-radius: 6px; font-family: 'Inter', sans-serif; font-size: 11.5px;
+  box-shadow: 0 1px 4px rgba(0,0,0,.35); overflow: hidden; }}
+.pj-nom {{ font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.pj-an {{ font-size: 10.5px; font-weight: 600; opacity: .9; white-space: nowrap; }}
+.pj-piste {{ outline: 2px dashed rgba(255,255,255,.9); outline-offset: -2px; }}
+.pj-vide {{ background: rgba(255,255,255,0.10); border: 1px dashed rgba(255,255,255,0.45); box-shadow: none; }}
+.pj-plus {{ text-align: center; font-size: 10.5px; color: #FFFFFF; font-weight: 700; }}
+.pj-leg {{ display: flex; flex-wrap: wrap; align-items: center; gap: 10px; justify-content: center; margin: 10px 0 2px;
+  font-size: 12px; color: var(--pfc-muted, #9FB3D1); }}
+.pj-grad {{ width: 160px; height: 12px; border-radius: 6px; background: linear-gradient(90deg, #C6E9FA, #08204E); }}
+.pj-leg-piste {{ flex-basis: 100%; text-align: center; }}
+</style>
+<div class='pj-terrain'>
+  <div class='pj-ligne' style='left:-2px;right:-2px;top:50%;height:0;border-width:2px 0 0 0'></div>
+  <div class='pj-ligne' style='left:50%;top:50%;width:18%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%'></div>
+  <div class='pj-ligne' style='left:22%;right:22%;top:-2px;height:14%;border-top:none'></div>
+  <div class='pj-ligne' style='left:22%;right:22%;bottom:-2px;height:14%;border-bottom:none'></div>
+  {''.join(_blocs)}
+</div>{_legende}""", unsafe_allow_html=True)
+    _n = sum(len(v) for v in compo.values())
+    if not _n:
+        st.info(f"Terrain vide : attribuer un niveau (1, 2 ou 3) aux joueuses dans l'onglet Gestion pour "
+                f"les placer sur le terrain {lib_saison}.")
+    else:
+        st.caption(f"{_n} joueuse(s) placée(s) · triées par niveau puis de la plus âgée à la plus jeune · "
+                   "N1/N2/N3 = niveau · les sortantes (Monte en Seniors, Prêt, Départ) ne sont pas affichées.")
 
 
 def render_kine_import(df_kine: pd.DataFrame, user_profile: str) -> None:
