@@ -1,0 +1,180 @@
+"""
+projection_utils.py
+
+Projection → effectif prévisionnel de la saison prochaine (table Supabase
+`projection_effectif`, cf. sql/2026-11-26_projection_effectif.sql) : statut projeté de
+chaque joueuse (reste, monte en Seniors, départ…), recrues ciblées ou signées, catégorie
+d'âge la saison projetée, synthèse par ligne.
+Sans dépendance Streamlit (tests : tests/test_projection_utils.py).
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Optional
+
+import pandas as pd
+
+A_DEFINIR = "À définir"
+STATUTS = [A_DEFINIR, "Reste", "Monte en Seniors", "Incertaine", "Prêt", "Départ",
+           "Recrue ciblée", "Recrue signée"]
+STATUTS_RECRUE = ["Recrue ciblée", "Recrue signée"]
+# Regroupement pour la synthèse
+PRESENTES = {"Reste", "Recrue signée"}
+PISTES = {"Incertaine", "Recrue ciblée", A_DEFINIR}
+SORTANTES = {"Monte en Seniors", "Prêt", "Départ"}
+COULEURS_STATUT = {
+    A_DEFINIR: "#8A9BB8", "Reste": "#2ECC71", "Monte en Seniors": "#1FA8E0", "Incertaine": "#F5A623",
+    "Prêt": "#B57EDC", "Départ": "#E74C3C", "Recrue ciblée": "#F5A623", "Recrue signée": "#2ECC71",
+}
+
+LIGNES = ["Gardiennes", "Défenseures", "Milieux", "Attaquantes"]
+AGE_MAX_U19 = 19  # âge atteint dans l'année civile de fin de saison
+
+
+def saison_courante(aujourd_hui: Optional[date] = None) -> int:
+    """Année de début de la saison en cours (juillet → juin) : 2026 pour 2026-27."""
+    t = aujourd_hui or date.today()
+    return t.year if t.month >= 7 else t.year - 1
+
+
+def code_saison(annee_debut: int) -> str:
+    """2027 → « 2728 » (format des saisons de l'app)."""
+    return f"{annee_debut % 100:02d}{(annee_debut + 1) % 100:02d}"
+
+
+def libelle_saison(code: str) -> str:
+    """« 2728 » → « 2027-28 »."""
+    return f"20{code[:2]}-{code[2:]}" if len(str(code)) == 4 else str(code)
+
+
+def annee_debut(code: str) -> int:
+    return 2000 + int(str(code)[:2])
+
+
+def annee_naissance(ddn) -> Optional[int]:
+    """Date de naissance (« 12/03/2009 », Timestamp, 2009…) → année, None si illisible."""
+    if ddn is None or (not isinstance(ddn, str) and pd.isna(ddn)) or str(ddn).strip() == "":
+        return None
+    if isinstance(ddn, int) or (isinstance(ddn, float) and float(ddn).is_integer()):
+        a = int(ddn)
+        return a if 1950 < a < 2100 else None
+    s = str(ddn).strip()
+    if s.isdigit() and len(s) == 4:
+        return int(s)
+    d = pd.to_datetime(s, errors="coerce", dayfirst=True)
+    return None if pd.isna(d) else int(d.year)
+
+
+def categorie_age(annee_nais: Optional[int], code: str) -> str:
+    """Catégorie d'âge la saison `code` : U19 tant que la joueuse a 19 ans au plus dans
+    l'année civile de fin de saison (2027-28 → nées en 2009 et après), sinon Seniors."""
+    if annee_nais is None:
+        return ""
+    age = annee_debut(code) + 1 - annee_nais
+    return "U19" if age <= AGE_MAX_U19 else "Seniors"
+
+
+def annee_u19(annee_nais: Optional[int], code: str) -> str:
+    """« 1re année », « 2e année », « 3e année » de U19 (vide hors U19)."""
+    if annee_nais is None:
+        return ""
+    age = annee_debut(code) + 1 - annee_nais
+    rang = {AGE_MAX_U19 - 2: "1re année", AGE_MAX_U19 - 1: "2e année", AGE_MAX_U19: "3e année"}
+    return rang.get(age, "")
+
+
+def ligne_poste(poste: str) -> str:
+    p = str(poste or "").lower()
+    if "gardien" in p:
+        return "Gardiennes"
+    if "milieu" in p:  # avant « défens » : « Milieu Défensif » est une milieu
+        return "Milieux"
+    if "défens" in p or "defens" in p or "latéral" in p or "lateral" in p:
+        return "Défenseures"
+    if "attaqu" in p:
+        return "Attaquantes"
+    return ""
+
+
+def tableau_projection(effectif: list, fiches: dict, enregistrees: pd.DataFrame, code: str) -> pd.DataFrame:
+    """Une ligne par joueuse : l'effectif actuel (statut « À définir » tant que rien n'est
+    enregistré) puis les recrues enregistrées pour la saison `code`.
+    `fiches` : {nom: {"ddn", "poste1"}} ; `enregistrees` : lignes de projection_effectif."""
+    sauv = {}
+    if enregistrees is not None and not enregistrees.empty:
+        e = enregistrees[enregistrees["saison"].astype(str) == str(code)]
+        sauv = {r["joueuse"]: r for r in e.to_dict("records")}
+    rows = []
+    for nom in effectif:
+        f = fiches.get(nom, {}) or {}
+        s = sauv.pop(nom, {})
+        rows.append({
+            "joueuse": nom, "recrue": False,
+            "naissance": annee_naissance(f.get("ddn")),
+            "poste": s.get("poste") or f.get("poste1") or "",
+            "statut": s.get("statut") or A_DEFINIR,
+            "commentaire": s.get("commentaire") or "",
+        })
+    for nom, s in sorted(sauv.items()):
+        # Recrues (ou joueuses sorties de l'effectif depuis l'enregistrement)
+        rows.append({
+            "joueuse": nom, "recrue": bool(s.get("recrue")),
+            "naissance": annee_naissance(s.get("annee_naissance")),
+            "poste": s.get("poste") or "", "statut": s.get("statut") or A_DEFINIR,
+            "commentaire": s.get("commentaire") or "",
+        })
+    df = pd.DataFrame(rows, columns=["joueuse", "recrue", "naissance", "poste", "statut", "commentaire"])
+    df["categorie"] = [categorie_age(a, code) for a in df["naissance"]]
+    df["annee_u19"] = [annee_u19(a, code) for a in df["naissance"]]
+    df["ligne"] = df["poste"].map(ligne_poste)
+    return df
+
+
+def alertes(df: pd.DataFrame) -> list[str]:
+    """Incohérences à signaler : joueuse projetée « Reste » alors qu'elle n'a plus l'âge U19."""
+    if df is None or df.empty:
+        return []
+    hors = df[(df["statut"] == "Reste") & (df["categorie"] == "Seniors")]
+    return [f"{r.joueuse} : projetée « Reste » mais plus en âge U19 (née en {r.naissance})."
+            for r in hors.itertuples()]
+
+
+def synthese(df: pd.DataFrame) -> dict:
+    """Comptes globaux et par ligne : présentes (reste + recrues signées), pistes
+    (incertaines, ciblées, à définir), sortantes."""
+    vide = {"presentes": 0, "pistes": 0, "sortantes": 0, "par_ligne": {l: {"presentes": 0, "pistes": 0}
+                                                                      for l in LIGNES}}
+    if df is None or df.empty:
+        return vide
+    out = {
+        "presentes": int(df["statut"].isin(PRESENTES).sum()),
+        "pistes": int(df["statut"].isin(PISTES).sum()),
+        "sortantes": int(df["statut"].isin(SORTANTES).sum()),
+        "par_ligne": {},
+    }
+    for l in LIGNES:
+        d = df[df["ligne"] == l]
+        out["par_ligne"][l] = {"presentes": int(d["statut"].isin(PRESENTES).sum()),
+                               "pistes": int(d["statut"].isin(PISTES).sum())}
+    return out
+
+
+def lignes_supabase(df: pd.DataFrame, code: str, maj_par: str = "") -> list[dict]:
+    """Tableau édité → lignes à upserter dans projection_effectif (clé saison + joueuse)."""
+    rows = []
+    for r in df.to_dict("records"):
+        nom = str(r.get("joueuse") or "").strip()
+        if not nom:
+            continue
+        nais = r.get("naissance")
+        rows.append({
+            "saison": str(code), "joueuse": nom,
+            "statut": r.get("statut") or A_DEFINIR,
+            "poste": (str(r.get("poste") or "").strip() or None),
+            "commentaire": (str(r.get("commentaire") or "").strip() or None),
+            "recrue": bool(r.get("recrue")),
+            "annee_naissance": int(nais) if nais is not None and not pd.isna(nais) else None,
+            "maj_par": maj_par or None,
+        })
+    return rows

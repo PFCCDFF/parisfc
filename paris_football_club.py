@@ -995,6 +995,175 @@ def _kine_champs(prefix: str, defauts: dict, kines: list) -> dict:
             "disponibilite": disponibilite, "kine": kine, "observations": observations}
 
 
+# ── Projection : effectif prévisionnel (table projection_effectif, projection_utils.py) ──
+@st.cache_data(ttl=60)
+def load_projection_effectif() -> pd.DataFrame:
+    """Toutes les lignes de projection (lecture paginée, piège n°7)."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return pd.DataFrame()
+    try:
+        rows, debut = [], 0
+        while True:
+            lot = (_sb.table("projection_effectif").select("*").order("id")
+                   .range(debut, debut + 999).execute().data or [])
+            rows += lot
+            if len(lot) < 1000:
+                break
+            debut += 1000
+    except Exception:
+        return pd.DataFrame()
+    return pd.DataFrame(rows)
+
+
+def enregistrer_projection(lignes: list) -> str:
+    """Upsert (saison, joueuse). Retourne "" si ok, sinon le message d'erreur."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return "Base de données indisponible."
+    if not lignes:
+        return ""
+    try:
+        _now = pd.Timestamp.now(tz="UTC").isoformat()
+        _sb.table("projection_effectif").upsert([{**l, "updated_at": _now} for l in lignes],
+                                               on_conflict="saison,joueuse").execute()
+    except Exception as e:
+        return str(e)
+    finally:
+        load_projection_effectif.clear()
+    return ""
+
+
+def supprimer_projection(saison: str, joueuse: str) -> bool:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return False
+    try:
+        _sb.table("projection_effectif").delete().eq("saison", str(saison)).eq("joueuse", joueuse).execute()
+        load_projection_effectif.clear()
+        return True
+    except Exception:
+        return False
+
+
+def render_projection(user_profile: str) -> None:
+    """Projection → effectif prévisionnel de la saison prochaine : statut projeté de chaque
+    joueuse de l'Effectif, recrues ciblées / signées, synthèse par ligne."""
+    import projection_utils as PU
+    st.header("🔭 Projection")
+    if get_supabase_client() is None:
+        st.warning("Connexion Supabase non configurée (SUPABASE_URL / SUPABASE_SERVICE_KEY manquants dans les secrets).")
+        return
+    _a0 = PU.saison_courante()
+    _codes = [PU.code_saison(_a0 + 1), PU.code_saison(_a0 + 2)]
+    _code = st.selectbox("Saison projetée", _codes, format_func=PU.libelle_saison, key="proj_saison")
+    _lib = PU.libelle_saison(_code)
+
+    _enr = load_projection_effectif()
+    if _enr.empty and get_supabase_client() is not None:
+        try:
+            get_supabase_client().table("projection_effectif").select("id").limit(1).execute()
+        except Exception:
+            st.error("La table `projection_effectif` n'existe pas encore dans Supabase : "
+                     "lancer `sql/2026-11-26_projection_effectif.sql` dans le SQL Editor.")
+            return
+    _effectif = liste_effectif()
+    _fiches = {n: get_player_demographics(n) for n in _effectif}
+    df = PU.tableau_projection(_effectif, _fiches, _enr, _code)
+
+    # ── Synthèse ──────────────────────────────────────────────────────────
+    _syn = PU.synthese(df)
+    m1, m2, m3 = st.columns(3)
+    m1.metric(f"Effectif {_lib} (présentes)", _syn["presentes"], help="Statut « Reste » ou « Recrue signée »")
+    m2.metric("Pistes / à trancher", _syn["pistes"], help="« À définir », « Incertaine », « Recrue ciblée »")
+    m3.metric("Sortantes", _syn["sortantes"], help="« Monte en Seniors », « Prêt », « Départ »")
+    for _al in PU.alertes(df):
+        st.warning(_al)
+
+    _cols = st.columns(len(PU.LIGNES))
+    for _col, _ligne in zip(_cols, PU.LIGNES):
+        with _col:
+            _c = _syn["par_ligne"][_ligne]
+            st.markdown(f"**{_ligne}** · {_c['presentes']} présente(s)"
+                        + (f" · {_c['pistes']} piste(s)" if _c["pistes"] else ""))
+            _d = df[df["ligne"] == _ligne].copy()
+            _d["_o"] = _d["statut"].map(lambda x: 0 if x in PU.PRESENTES else 1 if x in PU.PISTES else 2)
+            _cartes = []
+            for r in _d.sort_values(["_o", "joueuse"]).itertuples():
+                _coul = PU.COULEURS_STATUT.get(r.statut, "#8A9BB8")
+                _barre = "opacity:0.55;" if r.statut in PU.SORTANTES else ""
+                _cat = f"{r.categorie}" + (f" · {r.annee_u19}" if r.annee_u19 else "") if r.categorie else "âge ?"
+                _cartes.append(
+                    f"<div style='border-left:4px solid {_coul};background:rgba(12,40,92,0.55);border-radius:8px;"
+                    f"padding:6px 10px;margin-bottom:6px;{_barre}'>"
+                    f"<div style='font-weight:700;font-size:13px'>{_esc(r.joueuse)}</div>"
+                    f"<div style='font-size:11.5px;color:#9FB3D1'>{_esc(r.poste or '—')} · {_esc(_cat)}</div>"
+                    f"<div style='font-size:11.5px;color:{_coul};font-weight:600'>{_esc(r.statut)}</div></div>")
+            st.markdown("".join(_cartes) or "<div style='color:#9FB3D1;font-size:12px'>Aucune joueuse</div>",
+                        unsafe_allow_html=True)
+    _sans = df[df["ligne"] == ""]
+    if not _sans.empty:
+        st.caption("Sans poste renseigné : " + ", ".join(_sans["joueuse"]))
+
+    # ── Saisie ────────────────────────────────────────────────────────────
+    st.markdown(f"#### Statut projeté pour {_lib}")
+    st.caption("Modifier le statut, le poste ou le commentaire puis enregistrer. Les joueuses de l'Effectif "
+               "sont listées automatiquement ; les recrues s'ajoutent en dessous.")
+    _ed_src = df[["joueuse", "recrue", "naissance", "categorie", "poste", "statut", "commentaire"]].copy()
+    _ed_src["supprimer"] = False
+    _ed = st.data_editor(
+        _ed_src, hide_index=True, width="stretch", key=f"proj_editor_{_code}",
+        disabled=["joueuse", "recrue", "naissance", "categorie"],
+        column_config={
+            "joueuse": st.column_config.TextColumn("Joueuse"),
+            "recrue": st.column_config.CheckboxColumn("Recrue", width="small"),
+            "naissance": st.column_config.NumberColumn("Née en", format="%d", width="small"),
+            "categorie": st.column_config.TextColumn(f"Catégorie {_lib}", width="small"),
+            "poste": st.column_config.SelectboxColumn("Poste", options=POSTES_JOUEUSES),
+            "statut": st.column_config.SelectboxColumn("Statut projeté", options=PU.STATUTS, required=True),
+            "commentaire": st.column_config.TextColumn("Commentaire", width="large"),
+            "supprimer": st.column_config.CheckboxColumn("🗑️", help="Retirer une recrue de la projection",
+                                                         width="small"),
+        },
+    )
+    if st.button("💾 Enregistrer la projection", type="primary", key="proj_save"):
+        _a_suppr = _ed[_ed["supprimer"] & _ed["recrue"]]
+        _ok = all(supprimer_projection(_code, n) for n in _a_suppr["joueuse"])
+        _err = enregistrer_projection(PU.lignes_supabase(_ed[~(_ed["supprimer"] & _ed["recrue"])],
+                                                         _code, str(user_profile)))
+        if _err or not _ok:
+            st.error(f"Enregistrement incomplet : {_err or 'suppression impossible'}")
+        else:
+            st.success("Projection enregistrée.")
+            st.rerun()
+
+    with st.expander("➕ Ajouter une recrue"):
+        with st.form("proj_recrue_form", clear_on_submit=True):
+            c1, c2 = st.columns(2)
+            _nom = c1.text_input("Nom Prénom")
+            _nais = c2.number_input("Année de naissance", min_value=1990, max_value=2020,
+                                    value=PU.annee_debut(_code) - 17, step=1)
+            c3, c4 = st.columns(2)
+            _poste = c3.selectbox("Poste", POSTES_JOUEUSES)
+            _stat = c4.selectbox("Statut", PU.STATUTS_RECRUE)
+            _com = st.text_input("Commentaire (club actuel, contact…)")
+            if st.form_submit_button("Ajouter"):
+                _nom = " ".join(_nom.split())
+                if not _nom:
+                    st.error("Indiquer le nom de la recrue.")
+                elif _nom in set(df["joueuse"]):
+                    st.error(f"{_nom} est déjà dans la projection {_lib}.")
+                else:
+                    _err = enregistrer_projection(PU.lignes_supabase(pd.DataFrame([{
+                        "joueuse": _nom, "recrue": True, "naissance": int(_nais), "poste": _poste,
+                        "statut": _stat, "commentaire": _com}]), _code, str(user_profile)))
+                    if _err:
+                        st.error(_err)
+                    else:
+                        st.success(f"{_nom} ajoutée.")
+                        st.rerun()
+
+
 def render_kine_import(df_kine: pd.DataFrame, user_profile: str) -> None:
     """Import du classeur de suivi kiné (onglet « Saisie Séances ») dans seances_kine ; séances
     déjà présentes (même empreinte) ignorées : réimport sans doublon."""
@@ -15041,7 +15210,7 @@ def _vider_caches_noms() -> None:
     """Après une modification de l'Effectif : les données déjà chargées sont relues."""
     for f in (load_visites_medicales, load_mesures_corporelles, load_objectifs_joueuses,
               load_objectifs_pour_joueuse, load_pdi_evaluations, load_objectifs_historique,
-              load_objectifs_catalogue, load_seances_kine, load_presence_for_date,
+              load_objectifs_catalogue, load_seances_kine, load_projection_effectif, load_presence_for_date,
               load_presence_rate, load_rpe_joueuse, _noms_table_supabase):
         try:
             f.clear()
@@ -16589,6 +16758,7 @@ _ICONES_RUBRIQUES = {
     "fiole": '<path d="M9.5 3h5M10.5 3v6L5 18.5A1.7 1.7 0 0 0 6.5 21h11a1.7 1.7 0 0 0 1.5-2.5L13.5 9V3"/>'
              '<path d="M7.5 15h9"/>',
     "etoile": '<path d="M12 3.5l2.6 5.3 5.9.9-4.3 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.3-4.1 5.9-.9z"/>',
+    "projection": '<path d="M3.5 19.5h17M5 16l4.5-4.5 3.5 3 6.5-7"/><path d="M15 7.5h4v4"/>',
 }
 
 # (rubrique, description, icône, rôles autorisés — None = tout le monde)
@@ -16601,6 +16771,7 @@ RUBRIQUES_ACCUEIL = [
     ("Gestion", "Effectif, référentiel, profils, imports", "reglages", (ROLE_ADMIN,)),
     ("Médical", "Calendrier des visites et séances kiné, mesures, bilan", "coeur", (ROLE_ADMIN, ROLE_STAFF)),
     ("Recrutement", "Joueuses suivies et rapports de match", "loupe", (ROLE_ADMIN, ROLE_STAFF)),
+    ("Projection", "Effectif prévisionnel de la saison prochaine", "projection", (ROLE_ADMIN, ROLE_STAFF)),
     ("Laboratoire", "Fonctionnalités en test", "fiole", (ROLE_ADMIN,)),
 ]
 
@@ -16796,6 +16967,12 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
     elif page in RUBRIQUES_PERF:
         render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
                                 player_name, user_profile, permissions, role=role, rubrique=page)
+
+    elif page == "Projection":
+        if role not in (ROLE_ADMIN, ROLE_STAFF):
+            st.error("Accès réservé au staff.")
+        else:
+            render_projection(user_profile)
 
     elif page == "Recrutement":
         if role not in (ROLE_ADMIN, ROLE_STAFF):
