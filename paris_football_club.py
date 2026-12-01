@@ -16282,6 +16282,32 @@ def _recrutement_matchs(jid, j, nom_aff, _ph, pfc_kpi_all):
         "Fichier": m.get("nom_fichier", "")} for m in matchs]), hide_index=True, width="stretch")
     st.caption("Les fiches de statistiques se génèrent dans l'onglet 📄 Rapport.")
 
+    # Supprimer un match importé par erreur (même principe que les fiches d'observation :
+    # confirmation avant suppression). Le match est identifié par son fichier CSV (nom unique).
+    _lm = {m["fichier"]: f"{_libelle_match_recrutement(m)} · {m.get('nom_fichier', '')}" for m in matchs}
+    c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+    choix = c1.selectbox("Match à supprimer", list(_lm), format_func=lambda k: _lm[k],
+                         index=None, placeholder="Choisir un match…", key=f"rec_m_del_sel_{jid}")
+    if c2.button("🗑️ Supprimer", key=f"rec_m_del_{jid}", width="stretch", disabled=choix is None):
+        st.session_state[f"rec_m_conf_{jid}"] = choix
+    if choix is not None and st.session_state.get(f"rec_m_conf_{jid}") == choix:
+        st.warning(f"Supprimer définitivement le match {_lm[choix]} ?")
+        k1, k2 = st.columns(2)
+        if k1.button("Oui, supprimer", key=f"rec_m_ok_{jid}", type="primary"):
+            d = load_recrutement()
+            d[jid]["matchs"] = [x for x in d[jid].get("matchs", []) if x.get("fichier") != choix]
+            save_recrutement(d)
+            try:
+                os.remove(os.path.join(RECRUT_DIR, "csv", choix))
+            except OSError:
+                pass  # fichier déjà absent : le match est retiré de la liste quand même
+            for _k in (f"rec_m_conf_{jid}", f"rec_m_del_sel_{jid}", f"rap_m_sel_{jid}"):
+                st.session_state.pop(_k, None)  # rap_m_sel : indices des matchs du Rapport décalés
+            st.rerun()
+        if k2.button("Annuler", key=f"rec_m_ko_{jid}"):
+            st.session_state.pop(f"rec_m_conf_{jid}", None)
+            st.rerun()
+
 
 def _libelle_match_recrutement(m: dict) -> str:
     return (f"{pd.to_datetime(m['date']).strftime('%d/%m/%Y')} · {m.get('adversaire') or 'Adversaire ?'}"
