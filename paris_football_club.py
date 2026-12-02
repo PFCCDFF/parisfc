@@ -7597,6 +7597,42 @@ def get_tactical_files(force_reload: bool = False) -> list:
     return st.session_state[_key]
 
 
+def supprimer_match_tactique(chemin: str) -> Tuple[bool, str]:
+    """Supprime un match tactique (onglet Matchs, admin) : met à la corbeille du Drive le(s)
+    fichier(s) du même nom dans le dossier principal (sinon la sync nocturne le retéléchargerait),
+    puis supprime le fichier du serveur et vide les caches (comme « Mettre à jour la base »).
+    Si le Drive refuse, rien n'est supprimé sur le serveur. Retourne (ok, message)."""
+    nom = os.path.basename(chemin)
+    souche = os.path.splitext(nom)[0]
+    try:
+        service = authenticate_google_drive()
+        sur_drive = [f for f in list_files_in_folder(service, DRIVE_MAIN_FOLDER_ID)
+                     if os.path.splitext(str(f.get("name", "")))[0] == souche]  # Sheets : nom sans .csv
+        for f in sur_drive:
+            _execute_with_retry(service.files().update(fileId=f["id"], body={"trashed": True},
+                                                        supportsAllDrives=True))
+    except Exception as e:
+        return False, (f"Le Drive a refusé la suppression ({type(e).__name__}) : supprime « {souche} » à la main "
+                       f"dans le dossier principal du Drive, puis reclique sur Supprimer pour l'effacer du serveur.")
+    try:
+        if os.path.exists(chemin):
+            os.remove(chemin)
+    except OSError as e:
+        return False, f"Fichier mis à la corbeille du Drive, mais non supprimé du serveur ({e})."
+    st.session_state.pop("_tactical_files_cache", None)
+    st.cache_data.clear()
+    for _cp in [PARQUET_PFC_PATH, PARQUET_GPS_PATH, PARQUET_GPSW_PATH,
+                PARQUET_GPSM_PATH, PARQUET_EDF_PATH, PARQUET_META_PATH]:
+        try:
+            if os.path.exists(_cp):
+                os.remove(_cp)
+        except OSError:
+            pass
+    _drive = (f"mis à la corbeille du Drive ({len(sur_drive)} fichier{'s' if len(sur_drive) > 1 else ''})"
+              if sur_drive else "absent du Drive")
+    return True, f"Match supprimé : « {nom} » effacé du serveur, {_drive}."
+
+
 def filter_tactical_by_saison(tactical_files: list, selected_saison: str) -> list:
     """Filtre la liste des fichiers tactiques par saison sélectionnée."""
     if not selected_saison or selected_saison == "Toutes les saisons":
@@ -11565,13 +11601,50 @@ def _render_gps_match_tab(gps_match: "pd.DataFrame", player_name: str, permissio
 
         match_rows.sort(key=_sort_key)
 
+        # Libellés identiques (ex. deux fichiers du même match) : sans distinction, le second
+        # ne pouvait pas être choisi. On ajoute la date (et le nom du fichier si besoin).
+        _nb_lbl = Counter(m["display"] for m in match_rows)
+        for m in match_rows:
+            if _nb_lbl[m["display"]] > 1 and m.get("date") is not None and pd.notna(m.get("date")):
+                m["display"] += f" · {pd.Timestamp(m['date']).strftime('%d/%m/%Y')}"
+        _nb_lbl = Counter(m["display"] for m in match_rows)
+        for m in match_rows:
+            if _nb_lbl[m["display"]] > 1:
+                m["display"] += f" · {m['label']}"
+
         if not match_rows:
             st.info("Aucun fichier tactique trouvé.")
         else:
+            if "_tac_suppr_msg" in st.session_state:
+                st.success(st.session_state.pop("_tac_suppr_msg"))
             display_labels = [m["display"] for m in match_rows]
             sel_display = st.selectbox("Match", display_labels, key="tactical_match_sel")
             sel_row = next((m for m in match_rows if m["display"] == sel_display), match_rows[0])
             sel_match = sel_row["label"]
+
+            # Supprimer ce match (admin) : doublon ou fichier importé par erreur
+            _tac_chemin = (sel_row.get("tac_obj") or {}).get("path")
+            if _tac_chemin and check_permission(user_profile, "all", permissions):
+                with st.expander("🗑️ Supprimer ce match"):
+                    st.caption(f"Fichier : {os.path.basename(_tac_chemin)}. Il est mis à la corbeille du Drive "
+                               "(récupérable 30 jours) et effacé du serveur ; les données sont ensuite rechargées.")
+                    if st.button("Supprimer définitivement ce match", key=f"tac_suppr_{sel_display}"):
+                        st.session_state["_tac_suppr_conf"] = _tac_chemin
+                    if st.session_state.get("_tac_suppr_conf") == _tac_chemin:
+                        st.warning(f"Supprimer le match « {sel_display} » ?")
+                        _k1, _k2 = st.columns(2)
+                        if _k1.button("Oui, supprimer", type="primary", key=f"tac_suppr_ok_{sel_display}"):
+                            with st.spinner("Suppression…"):
+                                _ok, _msg = supprimer_match_tactique(_tac_chemin)
+                            st.session_state.pop("_tac_suppr_conf", None)
+                            if _ok:
+                                st.session_state["_tac_suppr_msg"] = _msg
+                                st.session_state.pop("tactical_match_sel", None)
+                                st.rerun()
+                            st.error(_msg)
+                        if _k2.button("Annuler", key=f"tac_suppr_ko_{sel_display}"):
+                            st.session_state.pop("_tac_suppr_conf", None)
+                            st.rerun()
 
             # Le fichier tactique est directement dans sel_row["tac_obj"]
             df_tactic = sel_row["tac_obj"].get("df") if sel_row.get("tac_obj") else None
