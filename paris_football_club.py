@@ -7633,6 +7633,51 @@ def supprimer_match_tactique(chemin: str) -> Tuple[bool, str]:
     return True, f"Match supprimé : « {nom} » effacé du serveur, {_drive}."
 
 
+def libelles_matchs_uniques(rows: list) -> None:
+    """Libellés « display » identiques (deux fichiers du même match) : sans distinction, le
+    second ne pouvait pas être choisi dans la liste. Ajoute la date, puis le nom du fichier."""
+    _nb = Counter(m["display"] for m in rows)
+    for m in rows:
+        _d = (m.get("tac_obj") or {}).get("date") if m.get("date") is None else m.get("date")
+        if _nb[m["display"]] > 1 and _d is not None and pd.notna(_d):
+            m["display"] += f" · {pd.Timestamp(_d).strftime('%d/%m/%Y')}"
+    _nb = Counter(m["display"] for m in rows)
+    for m in rows:
+        if _nb[m["display"]] > 1:
+            m["display"] += f" · {(m.get('tac_obj') or {}).get('filename') or m.get('label', '')}"
+
+
+def bloc_supprimer_match(tac: dict, libelle: str, cle_selecteur: str, user_profile, permissions) -> None:
+    """Admin : « 🗑️ Supprimer ce match » sous un sélecteur de match tactique, avec confirmation
+    (supprimer_match_tactique). Rien pour un match Bepro seul (pas de fichier Sportscode).
+    cle_selecteur : clé du selectbox de match, remise à zéro après suppression."""
+    if "_tac_suppr_msg" in st.session_state:
+        st.success(st.session_state.pop("_tac_suppr_msg"))
+    _chemin = (tac or {}).get("path")
+    if not _chemin or (tac or {}).get("bepro_only") or not check_permission(user_profile, "all", permissions):
+        return
+    with st.expander("🗑️ Supprimer ce match"):
+        st.caption(f"Fichier : {os.path.basename(_chemin)}. Il est mis à la corbeille du Drive "
+                   "(récupérable 30 jours) et effacé du serveur ; les données sont ensuite rechargées.")
+        if st.button("Supprimer définitivement ce match", key=f"tac_suppr_{cle_selecteur}_{libelle}"):
+            st.session_state["_tac_suppr_conf"] = _chemin
+        if st.session_state.get("_tac_suppr_conf") == _chemin:
+            st.warning(f"Supprimer le match « {libelle} » ?")
+            _k1, _k2 = st.columns(2)
+            if _k1.button("Oui, supprimer", type="primary", key=f"tac_suppr_ok_{cle_selecteur}_{libelle}"):
+                with st.spinner("Suppression…"):
+                    _ok, _msg = supprimer_match_tactique(_chemin)
+                st.session_state.pop("_tac_suppr_conf", None)
+                if _ok:
+                    st.session_state["_tac_suppr_msg"] = _msg
+                    st.session_state.pop(cle_selecteur, None)
+                    st.rerun()
+                st.error(_msg)
+            if _k2.button("Annuler", key=f"tac_suppr_ko_{cle_selecteur}_{libelle}"):
+                st.session_state.pop("_tac_suppr_conf", None)
+                st.rerun()
+
+
 def filter_tactical_by_saison(tactical_files: list, selected_saison: str) -> list:
     """Filtre la liste des fichiers tactiques par saison sélectionnée."""
     if not selected_saison or selected_saison == "Toutes les saisons":
@@ -11601,50 +11646,17 @@ def _render_gps_match_tab(gps_match: "pd.DataFrame", player_name: str, permissio
 
         match_rows.sort(key=_sort_key)
 
-        # Libellés identiques (ex. deux fichiers du même match) : sans distinction, le second
-        # ne pouvait pas être choisi. On ajoute la date (et le nom du fichier si besoin).
-        _nb_lbl = Counter(m["display"] for m in match_rows)
-        for m in match_rows:
-            if _nb_lbl[m["display"]] > 1 and m.get("date") is not None and pd.notna(m.get("date")):
-                m["display"] += f" · {pd.Timestamp(m['date']).strftime('%d/%m/%Y')}"
-        _nb_lbl = Counter(m["display"] for m in match_rows)
-        for m in match_rows:
-            if _nb_lbl[m["display"]] > 1:
-                m["display"] += f" · {m['label']}"
+        libelles_matchs_uniques(match_rows)
 
         if not match_rows:
             st.info("Aucun fichier tactique trouvé.")
         else:
-            if "_tac_suppr_msg" in st.session_state:
-                st.success(st.session_state.pop("_tac_suppr_msg"))
             display_labels = [m["display"] for m in match_rows]
             sel_display = st.selectbox("Match", display_labels, key="tactical_match_sel")
             sel_row = next((m for m in match_rows if m["display"] == sel_display), match_rows[0])
             sel_match = sel_row["label"]
 
-            # Supprimer ce match (admin) : doublon ou fichier importé par erreur
-            _tac_chemin = (sel_row.get("tac_obj") or {}).get("path")
-            if _tac_chemin and check_permission(user_profile, "all", permissions):
-                with st.expander("🗑️ Supprimer ce match"):
-                    st.caption(f"Fichier : {os.path.basename(_tac_chemin)}. Il est mis à la corbeille du Drive "
-                               "(récupérable 30 jours) et effacé du serveur ; les données sont ensuite rechargées.")
-                    if st.button("Supprimer définitivement ce match", key=f"tac_suppr_{sel_display}"):
-                        st.session_state["_tac_suppr_conf"] = _tac_chemin
-                    if st.session_state.get("_tac_suppr_conf") == _tac_chemin:
-                        st.warning(f"Supprimer le match « {sel_display} » ?")
-                        _k1, _k2 = st.columns(2)
-                        if _k1.button("Oui, supprimer", type="primary", key=f"tac_suppr_ok_{sel_display}"):
-                            with st.spinner("Suppression…"):
-                                _ok, _msg = supprimer_match_tactique(_tac_chemin)
-                            st.session_state.pop("_tac_suppr_conf", None)
-                            if _ok:
-                                st.session_state["_tac_suppr_msg"] = _msg
-                                st.session_state.pop("tactical_match_sel", None)
-                                st.rerun()
-                            st.error(_msg)
-                        if _k2.button("Annuler", key=f"tac_suppr_ko_{sel_display}"):
-                            st.session_state.pop("_tac_suppr_conf", None)
-                            st.rerun()
+            bloc_supprimer_match(sel_row.get("tac_obj"), sel_display, "tactical_match_sel", user_profile, permissions)
 
             # Le fichier tactique est directement dans sel_row["tac_obj"]
             df_tactic = sel_row["tac_obj"].get("df") if sel_row.get("tac_obj") else None
@@ -13118,9 +13130,11 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
                     (m.get("adversaire") or "").lower()
                 ))
 
+                libelles_matchs_uniques(_mrows_c)
                 _sd_c = st.selectbox("Match", [m["display"] for m in _mrows_c], key="perf_match_sel_collectif")
                 _sr_c = next((m for m in _mrows_c if m["display"] == _sd_c), _mrows_c[0])
                 _dft_c = _sr_c["tac_obj"].get("df")
+                bloc_supprimer_match(_sr_c["tac_obj"], _sd_c, "perf_match_sel_collectif", user_profile, permissions)
 
                 if _sr_c["tac_obj"].get("bepro_only"):
                     # Match Bepro sans Sportscode : indicateurs collectifs recalculés depuis
