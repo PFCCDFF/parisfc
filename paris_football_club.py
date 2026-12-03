@@ -1101,7 +1101,8 @@ def render_projection(user_profile: str) -> None:
                         f"<div style='border-left:4px solid {_coul};background:rgba(12,40,92,0.55);border-radius:8px;"
                         f"padding:6px 10px;margin-bottom:6px;{_barre}'>"
                         f"<div style='font-weight:700;font-size:13px'>{_esc(r.joueuse)}</div>"
-                        f"<div style='font-size:11.5px;color:#9FB3D1'>{_esc(r.poste or '—')} · {_esc(_cat)}</div>"
+                        f"<div style='font-size:11.5px;color:#9FB3D1'>{_esc(r.poste or '—')} · {_esc(_cat)}"
+                        f"{' · ' + _esc(r.equipe) if r.equipe else ''}{' · ' + _esc(r.contrat) if r.contrat else ''}</div>"
                         f"<div style='font-size:11.5px;color:{_coul};font-weight:600'>{_esc(r.statut)}</div></div>")
                 st.markdown("".join(_cartes) or "<div style='color:#9FB3D1;font-size:12px'>Aucune joueuse</div>",
                             unsafe_allow_html=True)
@@ -1111,11 +1112,12 @@ def render_projection(user_profile: str) -> None:
 
         # ── Saisie ────────────────────────────────────────────────────────────
         st.markdown(f"#### Statut projeté pour {_lib}")
-        st.caption("Modifier le statut, le poste, le niveau ou le commentaire puis enregistrer. Les joueuses de "
-                   "l'Effectif sont listées automatiquement ; les recrues s'ajoutent en dessous. Le niveau place "
-                   "la joueuse sur le terrain de l'onglet Visualisation.")
-        _ed_src = df[["joueuse", "recrue", "naissance", "categorie", "poste", "statut", "niveau",
-                      "commentaire"]].copy()
+        st.caption("Modifier le poste, l'équipe, le statut, le statut projeté, le niveau ou le commentaire puis "
+                   "enregistrer. Les joueuses de l'Effectif sont listées automatiquement ; les recrues s'ajoutent "
+                   "en dessous. Une joueuse avec une équipe ou un niveau apparaît sur le terrain de l'onglet "
+                   "Visualisation.")
+        _ed_src = df[["joueuse", "recrue", "naissance", "categorie", "poste", "equipe", "contrat", "statut",
+                      "niveau", "commentaire"]].copy()
         _ed_src["supprimer"] = False
         _ed = st.data_editor(
             _ed_src, hide_index=True, width="stretch", key=f"proj_editor_{_code}",
@@ -1126,6 +1128,11 @@ def render_projection(user_profile: str) -> None:
                 "naissance": st.column_config.NumberColumn("Née en", format="%d", width="small"),
                 "categorie": st.column_config.TextColumn(f"Catégorie {_lib}", width="small"),
                 "poste": st.column_config.SelectboxColumn("Poste", options=POSTES_JOUEUSES),
+                "equipe": st.column_config.SelectboxColumn(
+                    "Équipe", options=PU.EQUIPES, width="small",
+                    help="Équipe projetée : choisit le terrain de l'onglet Visualisation"),
+                "contrat": st.column_config.SelectboxColumn("Statut", options=PU.CONTRATS,
+                                                            help="Contrat pro, convention ou non conventionnée"),
                 "statut": st.column_config.SelectboxColumn("Statut projeté", options=PU.STATUTS, required=True),
                 "niveau": st.column_config.SelectboxColumn(
                     "Niveau", options=PU.NIVEAUX, width="small",
@@ -1154,8 +1161,11 @@ def render_projection(user_profile: str) -> None:
                                         value=PU.annee_debut(_code) - 17, step=1)
                 c3, c4, c5 = st.columns(3)
                 _poste = c3.selectbox("Poste", POSTES_JOUEUSES)
-                _stat = c4.selectbox("Statut", PU.STATUTS_RECRUE)
+                _stat = c4.selectbox("Statut projeté", PU.STATUTS_RECRUE)
                 _niv = c5.selectbox("Niveau", [""] + PU.NIVEAUX, format_func=lambda x: x or "—")
+                c6, c7 = st.columns(2)
+                _eq = c6.selectbox("Équipe", [""] + PU.EQUIPES, format_func=lambda x: x or "—")
+                _ctr = c7.selectbox("Statut", [""] + PU.CONTRATS, format_func=lambda x: x or "—")
                 _com = st.text_input("Commentaire (club actuel, contact…)")
                 if st.form_submit_button("Ajouter"):
                     _nom = " ".join(_nom.split())
@@ -1166,7 +1176,8 @@ def render_projection(user_profile: str) -> None:
                     else:
                         _err = enregistrer_projection(PU.lignes_supabase(pd.DataFrame([{
                             "joueuse": _nom, "recrue": True, "naissance": int(_nais), "poste": _poste,
-                            "statut": _stat, "niveau": _niv, "commentaire": _com}]), _code, str(user_profile)))
+                            "statut": _stat, "niveau": _niv, "equipe": _eq, "contrat": _ctr,
+                            "commentaire": _com}]), _code, str(user_profile)))
                         if _err:
                             st.error(_err)
                         else:
@@ -1182,7 +1193,11 @@ def render_projection_terrain(df: pd.DataFrame, lib_saison: str) -> None:
     (requestFullscreen) et export PNG (html2canvas, ~1920 px de large)."""
     import streamlit.components.v1 as components
     import projection_utils as PU
-    compo = PU.composition(df)
+    c1, c2 = st.columns(2)
+    _eq = c1.segmented_control("Équipe", PU.EQUIPES + ["Toutes"], default="U19", key="proj_terrain_equipe") or "U19"
+    _tri = c2.selectbox("Tri des joueuses", list(PU.TRIS), key="proj_terrain_tri")
+    _eq_f = None if _eq == "Toutes" else _eq
+    compo = PU.composition(df, _eq_f, _tri)
     _annees = [r["naissance"] for js in compo.values() for r in js if r["naissance"] is not None
                and not pd.isna(r["naissance"])]
     _vieille, _jeune = (int(min(_annees)), int(max(_annees))) if _annees else (0, 0)
@@ -1190,27 +1205,31 @@ def render_projection_terrain(df: pd.DataFrame, lib_saison: str) -> None:
     for poste, (libelle, gauche, haut) in PU.TERRAIN_433.items():
         js = compo.get(poste, [])
         _vig = []
-        for i in range(PU.VIGNETTES_PAR_POSTE):
-            if i < len(js):
-                r = js[i]
-                _a = None if r["naissance"] is None or pd.isna(r["naissance"]) else int(r["naissance"])
-                fond, txt = PU.teinte(_a, _vieille, _jeune)
-                _piste = " piste" if r["statut"] in PU.PISTES else ""
-                _vig.append(
-                    f"<div class='vig{_piste}' style='background:{fond};color:{txt}' "
-                    f"title='{_esc(r['joueuse'])} · {_esc(r['statut'])}'>"
-                    f"<span class='nom'>{_esc(r['joueuse'])}</span>"
-                    f"<span class='an'>{_a or '?'} · N{r['niveau'][-1]}</span></div>")
-            else:
-                _vig.append("<div class='vig vide'></div>")
+        for r in js[:PU.VIGNETTES_PAR_POSTE]:  # seules les vignettes occupées sont affichées
+            _a = None if r["naissance"] is None or pd.isna(r["naissance"]) or r["naissance"] == 9999 \
+                else int(r["naissance"])
+            fond, txt = PU.teinte(_a, _vieille, _jeune)
+            _piste = " piste" if r["statut"] in PU.PISTES else ""
+            _det = [str(_a or "?")]
+            if r.get("niveau") in PU.NIVEAUX:
+                _det.append(f"N{r['niveau'][-1]}")
+            if _eq_f is None and r.get("equipe"):
+                _det.append(r["equipe"])
+            _vig.append(
+                f"<div class='vig{_piste}' style='background:{fond};color:{txt}' "
+                f"title='{_esc(r['joueuse'])} · {_esc(r['statut'])}'>"
+                f"<span class='nom'>{_esc(r['joueuse'])}</span>"
+                f"<span class='an'>{_esc(' · '.join(_det))}</span></div>")
         _plus = (f"<div class='plus'>+{len(js) - PU.VIGNETTES_PAR_POSTE} autre(s)</div>"
                  if len(js) > PU.VIGNETTES_PAR_POSTE else "")
-        _blocs.append(f"<div class='poste' style='left:{gauche}%;top:{haut}%'>"
+        # Bloc centré verticalement sur le poste : `haut` = haut d'une colonne de 5 vignettes,
+        # dont le centre est ~9,8 % plus bas (libellé + 5 × 2,35 cqw, terrain 3/2).
+        _blocs.append(f"<div class='poste' style='left:{gauche}%;top:{haut + 9.8:.1f}%'>"
                       f"<div class='lib'>{_esc(libelle)}</div>{''.join(_vig)}{_plus}</div>")
     _ages = (f"<span>Plus jeune ({_jeune})</span><span class='grad'></span><span>Plus âgée ({_vieille})</span>"
              if _annees else "<span>Plus jeune</span><span class='grad'></span><span>Plus âgée</span>")
-    _titre = f"Projection {lib_saison} · 4-3-3"
-    _fichier = f"projection_{lib_saison.replace('-', '_')}.png"
+    _titre = f"Projection {lib_saison} · {_eq if _eq_f else 'toutes équipes'} · 4-3-3"
+    _fichier = f"projection_{(_eq_f or 'toutes').lower()}_{lib_saison.replace('-', '_')}.png"
     _html = f"""<!doctype html><html><head><meta charset="utf-8">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
 <style>
@@ -1231,7 +1250,7 @@ body {{ margin: 0; background: transparent; font-family: Inter, 'Segoe UI', Robo
   background: #2E7D46; border: .2cqw solid rgba(255,255,255,.75); }}
 .bande {{ position: absolute; top: 0; bottom: 0; width: 10%; background: #28703F; }}
 .ligne {{ position: absolute; border: .17cqw solid rgba(255,255,255,.55); }}
-.poste {{ position: absolute; transform: translateX(-50%); width: 17.4%; z-index: 2; }}
+.poste {{ position: absolute; transform: translate(-50%, -50%); width: 17.4%; z-index: 2; }}
 .lib {{ text-align: center; font-size: .82cqw; font-weight: 800; letter-spacing: .08em; text-transform: uppercase;
   color: #FFFFFF; text-shadow: 0 .08cqw .25cqw rgba(0,0,0,.6); margin-bottom: .3cqw; }}
 .vig {{ display: flex; justify-content: space-between; align-items: center; gap: .4cqw; height: 2.05cqw;
@@ -1260,7 +1279,7 @@ body {{ margin: 0; background: transparent; font-family: Inter, 'Segoe UI', Robo
   {''.join(_blocs)}
 </div>
 <div class="leg">{_ages}<span class="sep">|</span><span>Bordure en pointillés = piste (à définir, incertaine, recrue ciblée)</span>
-<span class="sep">|</span><span>N1 / N2 / N3 = niveau</span></div>
+<span class="sep">|</span><span>N1 / N2 / N3 = niveau</span><span class="sep">|</span><span>{_esc(_tri)}</span></div>
 </div></div>
 <script>
 function pleinEcran() {{
@@ -1284,11 +1303,12 @@ window.addEventListener("load", hauteur); window.addEventListener("resize", haut
     components.html(_html, height=905, scrolling=False)
     _n = sum(len(v) for v in compo.values())
     if not _n:
-        st.info(f"Terrain vide : attribuer un niveau (1, 2 ou 3) aux joueuses dans l'onglet Gestion pour "
-                f"les placer sur le terrain {lib_saison}.")
+        st.info(f"Terrain {_eq} vide : dans l'onglet Gestion, attribuer l'équipe"
+                f"{'' if _eq_f is None else ' ' + _eq} (ou un niveau) aux joueuses pour les placer sur le terrain "
+                f"{lib_saison}.")
     else:
-        st.caption(f"{_n} joueuse(s) placée(s) · triées par niveau puis de la plus âgée à la plus jeune · "
-                   "les sortantes (Monte en Seniors, Prêt, Départ) ne sont pas affichées.")
+        st.caption(f"{_n} joueuse(s) placée(s) · tri : {_tri} · les sortantes (Monte en Seniors, Prêt, Départ) "
+                   "ne sont pas affichées.")
 
 
 def render_kine_import(df_kine: pd.DataFrame, user_profile: str) -> None:

@@ -30,6 +30,12 @@ COULEURS_STATUT = {
 
 LIGNES = ["Gardiennes", "Défenseures", "Milieux", "Attaquantes"]
 NIVEAUX = ["Niveau 1", "Niveau 2", "Niveau 3"]
+EQUIPES = ["U19", "U23", "D1"]
+CONTRATS = ["Contrat pro", "Convention", "Non conventionnée"]
+TRIS = {
+    "Niveau (1 → 3)": ("niveau", True), "Niveau (3 → 1)": ("niveau", False),
+    "Âge (plus âgée → plus jeune)": ("age", True), "Âge (plus jeune → plus âgée)": ("age", False),
+}
 VIGNETTES_PAR_POSTE = 5
 
 # Terrain 4-3-3 pointe basse en paysage (attaque vers la droite) : poste de l'app →
@@ -133,6 +139,7 @@ def tableau_projection(effectif: list, fiches: dict, enregistrees: pd.DataFrame,
             "poste": s.get("poste") or f.get("poste1") or "",
             "statut": s.get("statut") or A_DEFINIR,
             "niveau": s.get("niveau") or "",
+            "equipe": s.get("equipe") or "", "contrat": s.get("contrat") or "",
             "commentaire": s.get("commentaire") or "",
         })
     for nom, s in sorted(sauv.items()):
@@ -141,9 +148,11 @@ def tableau_projection(effectif: list, fiches: dict, enregistrees: pd.DataFrame,
             "joueuse": nom, "recrue": bool(s.get("recrue")),
             "naissance": annee_naissance(s.get("annee_naissance")),
             "poste": s.get("poste") or "", "statut": s.get("statut") or A_DEFINIR,
-            "niveau": s.get("niveau") or "", "commentaire": s.get("commentaire") or "",
+            "niveau": s.get("niveau") or "", "equipe": s.get("equipe") or "",
+            "contrat": s.get("contrat") or "", "commentaire": s.get("commentaire") or "",
         })
-    df = pd.DataFrame(rows, columns=["joueuse", "recrue", "naissance", "poste", "statut", "niveau", "commentaire"])
+    df = pd.DataFrame(rows, columns=["joueuse", "recrue", "naissance", "poste", "statut", "niveau", "equipe",
+                                     "contrat", "commentaire"])
     df["categorie"] = [categorie_age(a, code) for a in df["naissance"]]
     df["annee_u19"] = [annee_u19(a, code) for a in df["naissance"]]
     df["ligne"] = df["poste"].map(ligne_poste)
@@ -191,6 +200,8 @@ def lignes_supabase(df: pd.DataFrame, code: str, maj_par: str = "") -> list[dict
             "saison": str(code), "joueuse": nom,
             "statut": r.get("statut") or A_DEFINIR,
             "niveau": (str(r.get("niveau") or "").strip() or None),
+            "equipe": (str(r.get("equipe") or "").strip() or None),
+            "contrat": (str(r.get("contrat") or "").strip() or None),
             "poste": (str(r.get("poste") or "").strip() or None),
             "commentaire": (str(r.get("commentaire") or "").strip() or None),
             "recrue": bool(r.get("recrue")),
@@ -202,16 +213,33 @@ def lignes_supabase(df: pd.DataFrame, code: str, maj_par: str = "") -> list[dict
 
 # ── Visualisation : terrain 4-3-3 ──────────────────────────────────────────
 
-def composition(df: pd.DataFrame) -> dict:
-    """{poste: [joueuses…]} pour le terrain : joueuses avec un niveau renseigné et non
-    sortantes, triées par niveau (1 d'abord) puis de la plus âgée à la plus jeune."""
+def composition(df: pd.DataFrame, equipe: Optional[str] = None, tri: str = "Niveau (1 → 3)") -> dict:
+    """{poste: [joueuses…]} pour le terrain : joueuses non sortantes avec un niveau ou une équipe
+    renseignés (seulement celles de `equipe` si elle est donnée), triées selon `tri` (clé de
+    TRIS : niveau 1 → 3 ou 3 → 1, puis de la plus âgée à la plus jeune ; ou âge dans un sens ou
+    dans l'autre, puis niveau). Sans niveau / année : en fin de liste."""
     out = {p: [] for p in TERRAIN_433}
     if df is None or df.empty:
         return out
-    d = df[df["niveau"].isin(NIVEAUX) & ~df["statut"].isin(SORTANTES) & df["poste"].isin(TERRAIN_433)].copy()
-    d["_n"] = d["niveau"].map(NIVEAUX.index)
-    d["_a"] = d["naissance"].fillna(9999)
-    for r in d.sort_values(["_n", "_a", "joueuse"]).to_dict("records"):
+    d = df.copy()
+    for c in ("niveau", "equipe"):
+        if c not in d.columns:
+            d[c] = ""
+        d[c] = d[c].fillna("")
+    d = d[(d["niveau"].isin(NIVEAUX) | d["equipe"].isin(EQUIPES)) & ~d["statut"].isin(SORTANTES)
+          & d["poste"].isin(TERRAIN_433)]
+    if equipe:
+        d = d[d["equipe"] == equipe]
+    cle, asc = TRIS.get(tri, ("niveau", True))
+    d["_n"] = d["niveau"].map(lambda v: NIVEAUX.index(v) if v in NIVEAUX else None)
+    d["_a"] = pd.to_numeric(d["naissance"], errors="coerce")
+    # Valeurs manquantes toujours en fin de liste, quel que soit le sens
+    d["_nk"] = d["_n"].fillna(99) if asc else (-d["_n"]).fillna(99)
+    d["_ak"] = d["_a"].fillna(9999) if asc else (-d["_a"]).fillna(9999)
+    ordre = ["_nk", "_a", "joueuse"] if cle == "niveau" else ["_ak", "_n", "joueuse"]
+    d["_a"] = d["_a"].fillna(9999)
+    d["_n"] = d["_n"].fillna(99)
+    for r in d.sort_values(ordre, kind="stable").to_dict("records"):
         out[r["poste"]].append(r)
     return out
 

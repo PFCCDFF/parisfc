@@ -99,6 +99,30 @@ class TestTerrain(unittest.TestCase):
         self.assertEqual([r["joueuse"] for r in c["Attaquante"]], ["J1", "J2", "J3"])
         self.assertEqual(c["Gardienne de But"], [])
 
+    def test_composition_equipe_et_tri(self):
+        df = pd.DataFrame([
+            {"joueuse": "A", "naissance": 2009, "poste": "Attaquante", "statut": "Reste", "niveau": "Niveau 2", "equipe": "U19"},
+            {"joueuse": "B", "naissance": 2011, "poste": "Attaquante", "statut": "Reste", "niveau": "Niveau 1", "equipe": "U19"},
+            {"joueuse": "C", "naissance": 2007, "poste": "Attaquante", "statut": "Reste", "niveau": "", "equipe": "U19"},
+            {"joueuse": "D", "naissance": 2006, "poste": "Attaquante", "statut": "Reste", "niveau": "Niveau 1", "equipe": "D1"},
+        ])
+        noms = lambda eq, tri: [r["joueuse"] for r in P.composition(df, eq, tri)["Attaquante"]]
+        self.assertEqual(noms("U19", "Niveau (1 → 3)"), ["B", "A", "C"])
+        self.assertEqual(noms("U19", "Niveau (3 → 1)"), ["A", "B", "C"])
+        self.assertEqual(noms("U19", "Âge (plus âgée → plus jeune)"), ["C", "A", "B"])
+        self.assertEqual(noms("U19", "Âge (plus jeune → plus âgée)"), ["B", "A", "C"])
+        self.assertEqual(noms("D1", "Niveau (1 → 3)"), ["D"])
+        self.assertEqual(len(noms(None, "Niveau (1 → 3)")), 4)
+
+    def test_equipe_contrat_enregistres(self):
+        enr = pd.DataFrame([{"saison": "2728", "joueuse": "A", "statut": "Reste", "niveau": None, "equipe": "U23",
+                             "contrat": "Convention", "poste": None, "commentaire": None, "recrue": False,
+                             "annee_naissance": None}])
+        df = P.tableau_projection(["A"], {"A": {"ddn": "2009", "poste1": "Attaquante"}}, enr, "2728")
+        self.assertEqual((df["equipe"].iloc[0], df["contrat"].iloc[0]), ("U23", "Convention"))
+        r = P.lignes_supabase(df, "2728")[0]
+        self.assertEqual((r["equipe"], r["contrat"], r["niveau"]), ("U23", "Convention", None))
+
     def test_teinte(self):
         vieille, _ = P.teinte(2007, 2007, 2011)
         jeune, _ = P.teinte(2011, 2007, 2011)
