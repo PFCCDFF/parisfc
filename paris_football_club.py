@@ -1479,6 +1479,339 @@ def delete_visite_medicale(visite_id: int) -> bool:
         return False
 
 
+# ── Dossier médical : pathologies + consultations enrichies (medical_utils.py) ──
+@st.cache_data(ttl=60)
+def load_pathologies() -> pd.DataFrame:
+    """Toutes les pathologies (lecture paginée), noms ramenés à l'Effectif. Vide si la table
+    n'existe pas encore (sql/2026-12-03_dossier_medical.sql)."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return pd.DataFrame()
+    try:
+        rows, debut = [], 0
+        while True:
+            lot = _sb.table("pathologies").select("*").order("id").range(debut, debut + 999).execute().data or []
+            rows += lot
+            if len(lot) < 1000:
+                break
+            debut += 1000
+    except Exception:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    if not df.empty:
+        df["date_debut"] = pd.to_datetime(df["date_debut"])
+    return canon_df(df, "joueuse")
+
+
+def pathologies_disponibles() -> bool:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return False
+    try:
+        _sb.table("pathologies").select("id").limit(1).execute()
+        return True
+    except Exception:
+        return False
+
+
+def enregistrer_pathologie(champs: dict, pathologie_id: int = None):
+    """Crée (ou met à jour) une pathologie. Retourne (id, "") ou (None, message d'erreur)."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return None, "Base de données indisponible."
+    ligne = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in champs.items()}
+    ligne["updated_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+    try:
+        if pathologie_id:
+            _sb.table("pathologies").update(ligne).eq("id", pathologie_id).execute()
+            pid = pathologie_id
+        else:
+            res = _sb.table("pathologies").insert(ligne).execute()
+            pid = int(res.data[0]["id"]) if res.data else None
+        return pid, ""
+    except Exception as e:
+        return None, str(e)
+    finally:
+        load_pathologies.clear()
+
+
+def supprimer_pathologie(pathologie_id: int) -> bool:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return False
+    try:
+        _sb.table("pathologies").delete().eq("id", pathologie_id).execute()
+        load_pathologies.clear()
+        _medical_invalidate()
+        return True
+    except Exception:
+        return False
+
+
+def _med_val(ligne, col):
+    if ligne is None:
+        return None
+    v = ligne.get(col) if hasattr(ligne, "get") else None
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return None
+    return v
+
+
+def consultation_champs(prefix: str, joueuse: str, date_consult, zone: str, pathos: pd.DataFrame,
+                        ligne=None):
+    """Champs « dossier » d'une consultation (médecin) : pathologie liée (ou nouvelle), côté,
+    conclusion = état de la joueuse, délai prévisionnel → date de retour, conduite à tenir,
+    poids. Retourne (champs visites_medicales, nouvelle pathologie à créer ou None)."""
+    import medical_utils as MU
+    st.markdown("**Dossier médical**")
+    _p = pathos[pathos["joueuse"] == joueuse] if pathos is not None and not pathos.empty else pd.DataFrame()
+    _opts = {"— Aucune —": None, "➕ Nouvelle pathologie": "nouvelle"}
+    if not _p.empty:
+        _p = _p.assign(_o=(_p["statut"] != "En cours").astype(int)).sort_values(["_o", "date_debut"],
+                                                                               ascending=[True, False])
+        _opts.update({MU.libelle_pathologie(r): int(r["id"]) for _, r in _p.iterrows()})
+    _act = _med_val(ligne, "pathologie_id")
+    _keys = list(_opts)
+    _idx = next((i for i, k in enumerate(_keys) if _act is not None and _opts[k] == int(_act)), 0)
+    c1, c2 = st.columns(2)
+    _choix = c1.selectbox("Pathologie liée", _keys, index=_idx, key=f"{prefix}_patho")
+    _cote_v = _med_val(ligne, "cote")
+    _cote = c2.selectbox("Côté", ["—"] + MU.COTES,
+                         index=(MU.COTES.index(_cote_v) + 1) if _cote_v in MU.COTES else 0, key=f"{prefix}_cote")
+    nouvelle = None
+    if _opts[_choix] == "nouvelle":
+        n1, n2 = st.columns([2, 1])
+        _lib = n1.text_input("Intitulé de la pathologie", key=f"{prefix}_patho_lib",
+                             placeholder="ex. Entorse du LLI, tendinopathie rotulienne, virose…")
+        _nat = n2.selectbox("Nature", MU.NATURES, key=f"{prefix}_patho_nat",
+                            help="Seules les pathologies traumatiques vont dans les antécédents traumatiques.")
+        nouvelle = {"joueuse": joueuse, "libelle": _lib.strip(), "nature": _nat, "zone": zone,
+                    "cote": None if _cote == "—" else _cote, "statut": "En cours",
+                    "date_debut": pd.Timestamp(date_consult).date()}
+    c3, c4, c5 = st.columns(3)
+    _conc_v = _med_val(ligne, "conclusion")
+    _conc = c3.selectbox("Conclusion (état de la joueuse)", ["—"] + MU.ETATS,
+                         index=(MU.ETATS.index(_conc_v) + 1) if _conc_v in MU.ETATS else 0, key=f"{prefix}_conc",
+                         help="Seule information partagée avec le reste du staff, avec la zone, le côté et la date "
+                              "de retour prévue.")
+    _del_v = _med_val(ligne, "delai_jours")
+    _delai = c4.number_input("Délai prévisionnel (jours)", min_value=0, step=1,
+                             value=int(_del_v) if _del_v is not None else 0, key=f"{prefix}_delai",
+                             help="Durée prévue avant le retour terrain (soins kiné, réathlé…). 0 = non défini.")
+    _retour = MU.date_retour(date_consult, _delai)
+    c5.markdown(f"<div style='padding-top:30px;font-size:14px'>Retour prévu : <b>"
+                f"{_retour.strftime('%d/%m/%Y') if _retour else '—'}</b></div>", unsafe_allow_html=True)
+    _cat = st.text_area("Conduite à tenir", value=_med_val(ligne, "conduite_a_tenir") or "", key=f"{prefix}_cat")
+    _pv = _med_val(ligne, "poids_kg")
+    _poids = st.number_input("Poids (kg) — reporté dans Mesures", min_value=0.0, step=0.1,
+                             value=float(_pv) if _pv is not None else None, key=f"{prefix}_poids")
+    champs = {
+        "pathologie_id": _opts[_choix] if isinstance(_opts[_choix], int) else None,
+        "cote": None if _cote == "—" else _cote,
+        "conclusion": None if _conc == "—" else _conc,
+        "delai_jours": int(_delai) if _delai else None,
+        "date_retour_prevue": _retour.isoformat() if _retour else None,
+        "conduite_a_tenir": _cat.strip() or None,
+        "poids_kg": _poids,
+    }
+    return champs, nouvelle
+
+
+def enregistrer_consultation(base: dict, champs: dict, nouvelle: dict, user_profile: str,
+                             visite_id: int = None) -> str:
+    """Crée la pathologie éventuelle, puis la consultation (ou la met à jour) ; reporte le poids
+    dans Mesures à la création. Retourne "" si tout est enregistré, sinon le message d'erreur."""
+    champs = dict(champs)
+    if nouvelle is not None:
+        if not nouvelle.get("libelle"):
+            return "Donne un intitulé à la nouvelle pathologie."
+        pid, err = enregistrer_pathologie({**nouvelle, "cree_par": str(user_profile)})
+        if err or not pid:
+            return f"Pathologie non créée : {err or 'identifiant inconnu'} (script sql/2026-12-03_dossier_medical.sql appliqué ?)"
+        champs["pathologie_id"] = pid
+    _sb = get_supabase_client()
+    if _sb is None:
+        return "Base de données indisponible."
+    ligne = {**base, **champs}
+    try:
+        if visite_id:
+            _sb.table("visites_medicales").update(ligne).eq("id", visite_id).execute()
+        else:
+            _sb.table("visites_medicales").insert(ligne).execute()
+            if champs.get("poids_kg"):
+                insert_mesure_corporelle(base["joueuse"], base["date"], champs["poids_kg"], None)
+    except Exception as e:
+        return (f"Échec de l'enregistrement : {e}. Vérifier que sql/2026-12-03_dossier_medical.sql "
+                "a été appliqué dans Supabase.")
+    finally:
+        _medical_invalidate()
+    return ""
+
+
+def _etat_badge(etat: str) -> str:
+    import medical_utils as MU
+    c = MU.COULEURS_ETAT.get(etat, "#8A9BB8")
+    return (f"<span style='background:{c};color:#061A40;border-radius:999px;padding:2px 10px;"
+            f"font-weight:700;font-size:12.5px'>{_esc(etat)}</span>")
+
+
+def render_etat_effectif(visites: pd.DataFrame, pathos: pd.DataFrame, roster: list) -> None:
+    """Résumé partageable avec tout le staff : état, localisation, côté, retour prévu (sans le
+    contenu des consultations)."""
+    import medical_utils as MU
+    st.caption("Résumé partagé avec tout le staff : état de la joueuse, localisation, côté et date de retour "
+               "prévue. Le contenu des consultations reste réservé au staff médical.")
+    r = MU.resume_staff(visites, pathos, roster)
+    _dispo = len(roster) - len(r)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Joueuses suivies", len(r))
+    c2.metric("Indisponibles", int((~r["État"].isin(MU.ETATS_DISPONIBLES | MU.ETATS_PARTIELS)).sum()) if not r.empty else 0,
+              help="Off, soins kiné, réathlé ou à évaluer")
+    c3.metric("Sans restriction", _dispo)
+    if r.empty:
+        st.success("Aucune joueuse en soins ou en reprise.")
+        return
+    _h = ["<table style='width:100%;border-collapse:collapse;font-size:14px'>"
+          "<tr style='color:#9FB8D8;text-align:left'><th>Joueuse</th><th>État</th><th>Localisation</th>"
+          "<th>Côté</th><th>Retour prévu</th><th>Depuis</th></tr>"]
+    for x in r.itertuples():
+        _ret = x._5.strftime("%d/%m/%Y") if x._5 else "—"
+        if x._6:
+            _ret += " <span style='color:#F5A623'>⚠ dépassé</span>"
+        _dep = x.Depuis.strftime("%d/%m/%Y") if x.Depuis else "—"
+        _h.append(f"<tr style='border-top:1px solid rgba(255,255,255,.12)'><td style='padding:7px 4px'><b>"
+                  f"{_esc(x.Joueuse)}</b></td><td>{_etat_badge(x.État)}</td><td>{_esc(x.Localisation)}</td>"
+                  f"<td>{_esc(x.Côté)}</td><td>{_ret}</td><td>{_dep}</td></tr>")
+    _h.append("</table>")
+    st.markdown("".join(_h), unsafe_allow_html=True)
+
+
+def render_dossier_medical(niveau: str, user_profile: str, visites: pd.DataFrame, kine: pd.DataFrame,
+                           roster: list) -> None:
+    """Dossier d'une joueuse : état actuel, pathologies (consultations rattachées), antécédents
+    traumatiques, historique des consultations. Médecin : saisie ; kiné : lecture."""
+    import medical_utils as MU
+    if not pathologies_disponibles():
+        st.error("La table `pathologies` n'existe pas encore : lancer `sql/2026-12-03_dossier_medical.sql` "
+                 "dans le SQL Editor de Supabase.")
+        return
+    pathos = load_pathologies()
+    medecin = niveau == MU.MEDECIN
+    j = st.selectbox("Joueuse", roster, key="dossier_joueuse")
+    if not j:
+        return
+    e = MU.etat_actuel(visites, j)
+    if e:
+        _ret = f" · retour prévu le {e['retour_prevu']:%d/%m/%Y}" if e.get("retour_prevu") else ""
+        st.markdown(f"État : {_etat_badge(e['etat'])} <span style='color:#9FB8D8'>depuis le {e['date']:%d/%m/%Y}"
+                    f"{_ret}</span>", unsafe_allow_html=True)
+        if e.get("en_retard"):
+            st.warning("Date de retour prévue dépassée : à réévaluer.")
+    else:
+        st.markdown(f"État : <span style='color:#9FB8D8'>aucune conclusion de consultation</span>", unsafe_allow_html=True)
+
+    _vj = visites[visites["joueuse"] == j] if visites is not None and not visites.empty else pd.DataFrame()
+    _pj = pathos[pathos["joueuse"] == j] if not pathos.empty else pd.DataFrame()
+
+    # ── Pathologies ───────────────────────────────────────────────────────
+    st.markdown("#### Pathologies")
+    if _pj.empty:
+        st.caption("Aucune pathologie enregistrée.")
+    for _, p in (_pj.sort_values(["statut", "date_debut"], ascending=[True, False]) if not _pj.empty else _pj).iterrows():
+        pid = int(p["id"])
+        with st.expander(("🔴 " if p["statut"] == "En cours" else "✅ ") + MU.libelle_pathologie(p)):
+            st.caption(f"{p.get('nature') or ''}" + (f" · terminée le {pd.to_datetime(p['date_fin']):%d/%m/%Y}"
+                                                    if _med_val(p, "date_fin") else ""))
+            if _med_val(p, "commentaire"):
+                st.markdown(_esc(p["commentaire"]))
+            _cp = MU.consultations_pathologie(_vj, pid)
+            if _cp.empty:
+                st.caption("Aucune consultation rattachée.")
+            else:
+                for _, c in _cp.iterrows():
+                    _conc = _etat_badge(c["conclusion"]) if _med_val(c, "conclusion") else ""
+                    st.markdown(f"**{pd.to_datetime(c['date']):%d/%m/%Y}** · {_esc(c.get('professionnel') or '')} · "
+                                f"{_esc(c.get('type_soin') or '')} {_conc}", unsafe_allow_html=True)
+                    for lib, col in (("Conduite à tenir", "conduite_a_tenir"), ("Commentaire", "commentaire")):
+                        if _med_val(c, col):
+                            st.markdown(f"<div style='margin:0 0 6px 14px;font-size:13.5px'><span style='color:#9FB8D8'>"
+                                        f"{lib} :</span> {_esc(c[col])}</div>", unsafe_allow_html=True)
+            if medecin:
+                f1, f2, f3 = st.columns(3)
+                _st = f1.selectbox("Statut", MU.STATUTS_PATHO, index=MU.STATUTS_PATHO.index(p["statut"])
+                                   if p["statut"] in MU.STATUTS_PATHO else 0, key=f"patho_st_{pid}")
+                _fin = f2.date_input("Date de fin", value=pd.to_datetime(p["date_fin"]).date()
+                                     if _med_val(p, "date_fin") else date.today(), format="DD/MM/YYYY",
+                                     key=f"patho_fin_{pid}", disabled=_st != "Guérie")
+                _nat = f3.selectbox("Nature", MU.NATURES, index=MU.NATURES.index(p["nature"])
+                                    if p.get("nature") in MU.NATURES else 0, key=f"patho_nat_{pid}")
+                _com = st.text_area("Commentaire", value=_med_val(p, "commentaire") or "", key=f"patho_com_{pid}")
+                b1, b2 = st.columns(2)
+                if b1.button("💾 Enregistrer", key=f"patho_save_{pid}", width="stretch"):
+                    _, err = enregistrer_pathologie({"statut": _st, "nature": _nat, "commentaire": _com.strip() or None,
+                                                     "date_fin": _fin if _st == "Guérie" else None}, pid)
+                    st.error(err) if err else st.rerun()
+                if b2.button("🗑️ Supprimer la pathologie", key=f"patho_del_{pid}", width="stretch",
+                             help="Les consultations rattachées sont conservées (sans pathologie liée)."):
+                    st.rerun() if supprimer_pathologie(pid) else st.error("Suppression impossible.")
+
+    if medecin:
+        with st.expander("➕ Nouvelle consultation"):
+            k1, k2, k3 = st.columns(3)
+            _d = k1.date_input("Date", value=date.today(), format="DD/MM/YYYY", key="dos_c_date")
+            _pro = k2.selectbox("Professionnel", [x for x in MEDICAL_PROFESSIONNELS if x != "Kiné"], key="dos_c_pro")
+            _soin = k3.selectbox("Type de soin", MEDICAL_TYPES_SOIN, key="dos_c_soin")
+            k4, k5 = st.columns(2)
+            _zone = k4.selectbox("Partie du corps", MEDICAL_ZONES_CORPS, key="dos_c_zone")
+            _arret = k5.number_input("Durée de l'arrêt complet (jours)", min_value=0, value=0, step=1, key="dos_c_arret")
+            _com = st.text_area("Commentaire", key="dos_c_com")
+            _ch, _nv = consultation_champs("dos_c", j, _d, _zone, pathos)
+            if st.button("➕ Enregistrer la consultation", type="primary", key="dos_c_save"):
+                err = enregistrer_consultation(
+                    {"joueuse": j, "date": _d.isoformat(), "professionnel": _pro, "type_soin": _soin,
+                     "partie_corps": _zone, "duree_arret_jours": int(_arret), "commentaire": _com.strip() or None},
+                    _ch, _nv, user_profile)
+                if err:
+                    st.error(err)
+                else:
+                    st.success("Consultation enregistrée.")
+                    st.rerun()
+
+    # ── Antécédents traumatiques ──────────────────────────────────────────
+    st.markdown("#### Antécédents traumatiques")
+    _at = MU.antecedents_traumatiques(pathos, j)
+    if _at.empty:
+        st.caption("Aucun (les pathologies traumatiques s'y ajoutent automatiquement ; les atraumatiques, "
+                   "comme les viroses, n'y figurent pas).")
+    else:
+        st.markdown("".join(f"<div style='font-size:14px;margin-bottom:4px'>• {_esc(MU.libelle_pathologie(r))}</div>"
+                            for _, r in _at.iterrows()), unsafe_allow_html=True)
+
+    # ── Historique des consultations ──────────────────────────────────────
+    st.markdown("#### Consultations")
+    if _vj.empty:
+        st.caption("Aucune consultation.")
+    else:
+        _lib_p = {int(r["id"]): r["libelle"] for _, r in _pj.iterrows()} if not _pj.empty else {}
+        _h = _vj.sort_values("date", ascending=False).copy()
+        _tab = pd.DataFrame({
+            "Date": pd.to_datetime(_h["date"]).dt.strftime("%d/%m/%Y"),
+            "Professionnel": _h.get("professionnel"),
+            "Soin": _h.get("type_soin"),
+            "Zone": _h.get("partie_corps"),
+            "Pathologie": [(_lib_p.get(int(x)) if _med_val({"x": x}, "x") is not None else "") or ""
+                           for x in _h.get("pathologie_id", pd.Series([None] * len(_h)))],
+            "Conclusion": _h.get("conclusion", pd.Series([None] * len(_h))),
+            "Retour prévu": pd.to_datetime(_h.get("date_retour_prevue", pd.Series([None] * len(_h))),
+                                           errors="coerce").dt.strftime("%d/%m/%Y"),
+            "Conduite à tenir": _h.get("conduite_a_tenir", pd.Series([None] * len(_h))),
+            "Commentaire": _h.get("commentaire"),
+        })
+        st.dataframe(_tab, hide_index=True, width="stretch")
+    if not medecin:
+        st.caption("Lecture seule : la saisie du dossier est réservée au médecin.")
+
+
 def medical_visit_dates(df: pd.DataFrame) -> set:
     """Dates (set d'objets date) ayant au moins une visite — pour marquer le calendrier."""
     if df is None or df.empty:
@@ -18657,257 +18990,315 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
 
             _med_df = load_visites_medicales()
             _med_kine_df = load_seances_kine()  # séances kiné (trame du classeur de suivi kiné)
-            _med_tab_cal, _med_tab_mesures, _med_tab_bilan = st.tabs(["📅 Calendrier", "📏 Mesures", "📊 Bilan"])
+            # Niveau d'accès (colonne « Permissions » du fichier des profils) : médecin (« all » ou
+            # « medical ») = tout ; kiné (« kine ») = séances kiné + dossier en lecture ; reste du
+            # staff = résumé (état, zone, côté, retour prévu) et mesures.
+            import medical_utils as _MU
+            _med_niveau = _MU.niveau_acces((permissions.get(user_profile) or {}).get("permissions", []), role)
+            _med_pathos = load_pathologies()
+            if _med_niveau == _MU.STAFF:
+                _med_tab_etat, _med_tab_mesures = st.tabs(["🩺 État de l'effectif", "📏 Mesures"])
+                _med_tab_cal = _med_tab_dossier = _med_tab_bilan = None
+            else:
+                _med_tab_cal, _med_tab_dossier, _med_tab_etat, _med_tab_mesures, _med_tab_bilan = st.tabs(
+                    ["📅 Calendrier", "🗂️ Dossier", "🩺 État de l'effectif", "📏 Mesures", "📊 Bilan"])
+
+            with _med_tab_etat:
+                render_etat_effectif(_med_df, _med_pathos, _med_get_roster())
+
+            if _med_tab_dossier is not None:
+                with _med_tab_dossier:
+                    render_dossier_medical(_med_niveau, user_profile, _med_df, _med_kine_df, _med_get_roster())
 
             # ── Calendrier ──────────────────────────────────────────────────
-            with _med_tab_cal:
-                _med_dates = medical_visit_dates(_med_df) | medical_visit_dates(_med_kine_df)
-                _med_today = date.today()
+            if _med_tab_cal is not None:
+                with _med_tab_cal:
+                    _med_dates = medical_visit_dates(_med_df) | medical_visit_dates(_med_kine_df)
+                    _med_today = date.today()
 
-                if "_med_cal_year" not in st.session_state:
-                    st.session_state["_med_cal_year"] = _med_today.year
-                if "_med_cal_month" not in st.session_state:
-                    st.session_state["_med_cal_month"] = _med_today.month
+                    if "_med_cal_year" not in st.session_state:
+                        st.session_state["_med_cal_year"] = _med_today.year
+                    if "_med_cal_month" not in st.session_state:
+                        st.session_state["_med_cal_month"] = _med_today.month
 
-                _mnc1, _mnc2, _mnc3, _mnc4 = st.columns([1, 2, 3, 1])
-                with _mnc1:
-                    if st.button("◀", key="med_cal_prev_month", width="stretch"):
-                        _m, _y = st.session_state["_med_cal_month"] - 1, st.session_state["_med_cal_year"]
-                        if _m < 1:
-                            _m, _y = 12, _y - 1
-                        st.session_state["_med_cal_month"], st.session_state["_med_cal_year"] = _m, _y
-                        st.rerun()
-                with _mnc2:
-                    _med_years_avail = sorted({d.year for d in _med_dates} | {_med_today.year, st.session_state["_med_cal_year"]})
-                    st.session_state["_med_cal_year"] = st.selectbox(
-                        "Année", _med_years_avail,
-                        index=_med_years_avail.index(st.session_state["_med_cal_year"]),
-                        key="med_cal_year_sel", label_visibility="collapsed",
-                    )
-                with _mnc3:
-                    st.markdown(
-                        f"<div style='text-align:center;font-family:Oswald,sans-serif;font-size:18px;"
-                        f"font-weight:600;letter-spacing:0.05em;padding-top:6px;color:#FFFFFF'>"
-                        f"{_MED_MOIS_FR[st.session_state['_med_cal_month'] - 1]} {st.session_state['_med_cal_year']}</div>",
-                        unsafe_allow_html=True
-                    )
-                with _mnc4:
-                    if st.button("▶", key="med_cal_next_month", width="stretch"):
-                        _m, _y = st.session_state["_med_cal_month"] + 1, st.session_state["_med_cal_year"]
-                        if _m > 12:
-                            _m, _y = 1, _y + 1
-                        st.session_state["_med_cal_month"], st.session_state["_med_cal_year"] = _m, _y
-                        st.rerun()
-
-                _med_year, _med_month = st.session_state["_med_cal_year"], st.session_state["_med_cal_month"]
-
-                _calmod.setfirstweekday(_calmod.MONDAY)
-                _med_weeks = _calmod.monthcalendar(_med_year, _med_month)
-
-                _mhcols = st.columns(7)
-                for _mhc, _mlbl in zip(_mhcols, _MED_JOURS_FR):
-                    _mhc.markdown(
-                        f"<div style='text-align:center;font-size:11px;color:#9FB8D8;"
-                        f"font-weight:600;text-transform:uppercase'>{_mlbl}</div>",
-                        unsafe_allow_html=True
-                    )
-
-                for _mweek in _med_weeks:
-                    _mwcols = st.columns(7)
-                    for _mwc, _mday in zip(_mwcols, _mweek):
-                        with _mwc:
-                            if _mday == 0:
-                                st.write("")
-                                continue
-                            _md_date = date(_med_year, _med_month, _mday)
-                            _has_data = _md_date in _med_dates
-                            _is_sel = st.session_state.get("_med_dialog_date") == _md_date
-                            if st.button(
-                                f"{'🩺 ' if _has_data else ''}{_mday}", key=f"med_day_{_md_date.isoformat()}",
-                                type="primary" if _is_sel else "secondary",
-                                width="stretch",
-                            ):
-                                # Pas de st.rerun() explicite : le clic déclenche déjà un rerun
-                                # naturel, le bloc dialog ci-dessous relit _med_dialog_date dans
-                                # ce même rerun (même raisonnement que pour Présence).
-                                st.session_state["_med_dialog_date"] = _md_date
-                                st.session_state["_active_dialog_id"] = "medical"
-
-                st.caption("🩺 Jour avec visite(s) médicale(s) ou séance(s) de kiné — clique sur une date pour "
-                           "saisir/consulter (professionnel « Kiné » : trame du classeur de suivi kiné).")
-                with st.expander("📥 Importer le classeur de suivi kiné (historique des séances)"):
-                    render_kine_import(_med_kine_df, user_profile)
-
-                _med_dialog_date = st.session_state.get("_med_dialog_date")
-                if _med_dialog_date and st.session_state.get("_active_dialog_id") == "medical":
-                    _med_roster = _med_get_roster()
-                    _med_date_iso = _med_dialog_date.isoformat()
-
-                    def _medical_fermer():  # fermeture par la croix
-                        st.session_state.pop("_med_dialog_date", None)
-                        st.session_state.pop("_active_dialog_id", None)
-
-                    @st.dialog(f"Visites médicales du {_med_dialog_date.strftime('%d/%m/%Y')}", on_dismiss=_medical_fermer,
-                               width="large")
-                    def _medical_dialog():
-                        st.markdown("#### Ajouter une visite")
-                        _ma1, _ma2 = st.columns(2)
-                        _ma_joueuse = _ma1.selectbox("Joueuse", _med_roster, key="med_add_joueuse")
-                        _ma_pro = _ma2.selectbox("Professionnel", MEDICAL_PROFESSIONNELS, key="med_add_pro")
-                        if _ma_pro == "Kiné":
-                            # Séance de kiné / réathlétisation : trame de l'onglet « Saisie Séances »
-                            # du classeur de suivi kiné (table seances_kine).
-                            import kine_utils as _KU
-                            _kines = _KU.KINES + sorted(set(_med_kine_df["praticien"].dropna()) - set(_KU.KINES)) \
-                                if not _med_kine_df.empty else list(_KU.KINES)
-                            _k_prec = (_med_kine_df[_med_kine_df["joueuse"] == _ma_joueuse]
-                                       if not _med_kine_df.empty else pd.DataFrame())
-                            _k_def = {}
-                            if not _k_prec.empty:
-                                _kp = _k_prec.iloc[0]
-                                _k_def = {k: _kp.get(k) for k in ("action", "zone", "type_blessure", "praticien")}
-                                st.caption(f"Dernière séance : {_kp['date']:%d/%m/%Y} · {_kp.get('action') or ''} · "
-                                           f"{_kp.get('zone') or ''} · lendemain : {_kp.get('statut') or '—'} "
-                                           "(zone, blessure et kiné repris par défaut)")
-                            _k_champs = _kine_champs(f"med_add_kine_{_ma_joueuse}", _k_def, _kines)
-                            if st.button("➕ Ajouter la séance", type="primary", key="med_add_kine_btn"):
-                                _k_err = enregistrer_seance_kine({"date": _med_dialog_date, "joueuse": _ma_joueuse,
-                                                                  **_k_champs}, user_profile)
-                                if _k_err:
-                                    st.error(_k_err)
-                                else:
-                                    st.success(f"Séance de kiné ajoutée pour {_ma_joueuse}.")
-                                    st.rerun()
-                        else:
-                            _ma_soin = _ma1.selectbox("Type de soin", MEDICAL_TYPES_SOIN, key="med_add_soin")
-                            if _ma_soin == "Autre":
-                                _ma_soin = st.text_input("Préciser le type de soin", key="med_add_soin_libre")
-                            _ma_zone = _ma2.selectbox("Partie du corps", MEDICAL_ZONES_CORPS, key="med_add_zone")
-                            _ma_arret = st.number_input("Durée de l'arrêt complet (jours, 0 si aucun)",
-                                                         min_value=0, value=0, step=1, key="med_add_arret")
-                            _ma_com = st.text_area("Commentaire (facultatif)", key="med_add_com")
-                            _ma_rdv, _ma_rdv_err = medical_rdv_inputs("med_add")
-
-                            if st.button("➕ Ajouter", type="primary", key="med_add_btn"):
-                                if _ma_soin == "Autre" or not str(_ma_soin).strip():
-                                    st.warning("Précise un type de soin.")
-                                elif _ma_rdv_err:
-                                    st.warning(_ma_rdv_err)
-                                else:
-                                    if insert_visite_medicale(
-                                        joueuse=_ma_joueuse, date_iso=_med_date_iso, professionnel=_ma_pro,
-                                        type_soin=str(_ma_soin).strip(), partie_corps=_ma_zone,
-                                        duree_arret_jours=_ma_arret, commentaire=_ma_com, rdv=_ma_rdv,
-                                    ):
-                                        st.success(f"Visite ajoutée pour {_ma_joueuse}.")
-                                        st.rerun()
-                                    else:
-                                        st.error(_MED_RDV_ERREUR if _ma_rdv else
-                                                 "Échec de l'enregistrement (Supabase indisponible ?).")
-
-                        st.divider()
-                        st.markdown("#### Visites déjà enregistrées ce jour")
-                        _med_day_visits = medical_visits_for_date(_med_df, _med_dialog_date)
-                        if _med_day_visits.empty:
-                            st.caption("Aucune visite enregistrée.")
-                        else:
-                            def _med_row_label(r):
-                                _rdv = " — 📌 Rdv complémentaire" if r.get("rdv_complementaire") == True else ""  # == : numpy.bool_ / NaN
-                                return f"{r['joueuse']} — {r['professionnel']} — {r['type_soin']}{_rdv}"
-                            _med_options = {_med_row_label(r): int(r["id"]) for _, r in _med_day_visits.iterrows()}
-                            _med_choix = st.selectbox("Visite", list(_med_options.keys()), key="med_edit_pick")
-                            _med_vid = _med_options[_med_choix]
-                            _med_ligne = _med_day_visits[_med_day_visits["id"] == _med_vid].iloc[0]
-
-                            _me1, _me2 = st.columns(2)
-                            _me_joueuse = _me1.selectbox(
-                                "Joueuse", _med_roster,
-                                index=_med_roster.index(_med_ligne["joueuse"]) if _med_ligne["joueuse"] in _med_roster else 0,
-                                key=f"med_ed_joueuse_{_med_vid}",
-                            )
-                            _me_pro = _me2.selectbox(
-                                "Professionnel", MEDICAL_PROFESSIONNELS,
-                                index=MEDICAL_PROFESSIONNELS.index(_med_ligne["professionnel"]) if _med_ligne["professionnel"] in MEDICAL_PROFESSIONNELS else 0,
-                                key=f"med_ed_pro_{_med_vid}",
-                            )
-                            _me_zone = _me1.selectbox(
-                                "Partie du corps", MEDICAL_ZONES_CORPS,
-                                index=MEDICAL_ZONES_CORPS.index(_med_ligne["partie_corps"]) if _med_ligne["partie_corps"] in MEDICAL_ZONES_CORPS else 0,
-                                key=f"med_ed_zone_{_med_vid}",
-                            )
-                            _me_arret = _me2.number_input(
-                                "Durée de l'arrêt (jours)", min_value=0,
-                                value=int(_med_ligne["duree_arret_jours"]) if pd.notna(_med_ligne["duree_arret_jours"]) else 0,
-                                step=1, key=f"med_ed_arret_{_med_vid}",
-                            )
-                            _me_soin = st.text_input("Type de soin", value=_med_ligne["type_soin"] or "",
-                                                      key=f"med_ed_soin_{_med_vid}")
-                            _me_com = st.text_area(
-                                "Commentaire",
-                                value=_med_ligne["commentaire"] if pd.notna(_med_ligne["commentaire"]) else "",
-                                key=f"med_ed_com_{_med_vid}",
-                            )
-                            _me_rdv, _me_rdv_err = medical_rdv_inputs(f"med_ed_{_med_vid}", _med_ligne)
-
-                            _meb1, _meb2 = st.columns(2)
-                            if _meb1.button("💾 Enregistrer", type="primary", key=f"med_ed_save_{_med_vid}", width="stretch"):
-                                if _me_rdv_err:
-                                    st.warning(_me_rdv_err)
-                                elif update_visite_medicale(
-                                    _med_vid, joueuse=_me_joueuse, professionnel=_me_pro,
-                                    type_soin=(_me_soin or "").strip() or _med_ligne["type_soin"],
-                                    partie_corps=_me_zone, duree_arret_jours=int(_me_arret),
-                                    commentaire=_me_com.strip() or None, **(_me_rdv or {}),
-                                ):
-                                    st.success("Visite mise à jour.")
-                                    st.rerun()
-                                else:
-                                    st.error(_MED_RDV_ERREUR if _me_rdv else "Échec de la mise à jour.")
-                            if _meb2.button("🗑️ Supprimer", key=f"med_ed_del_{_med_vid}", width="stretch"):
-                                if delete_visite_medicale(_med_vid):
-                                    st.success("Visite supprimée.")
-                                    st.rerun()
-                                else:
-                                    st.error("Échec de la suppression.")
-
-                        st.divider()
-                        st.markdown("#### Séances de kiné ce jour")
-                        _k_jour = (_med_kine_df[_med_kine_df["date"].dt.date == _med_dialog_date]
-                                   if not _med_kine_df.empty else pd.DataFrame())
-                        if _k_jour.empty:
-                            st.caption("Aucune séance de kiné enregistrée.")
-                        else:
-                            import kine_utils as _KU
-                            _kines_j = _KU.KINES + sorted(set(_med_kine_df["praticien"].dropna()) - set(_KU.KINES))
-                            _k_opts = {f"{r['joueuse']} — {r.get('action') or ''} — {r.get('zone') or ''} — "
-                                       f"{r.get('praticien') or ''}": int(r["id"]) for _, r in _k_jour.iterrows()}
-                            _k_choix = st.selectbox("Séance", list(_k_opts), key="med_kine_edit_pick")
-                            _k_id = _k_opts[_k_choix]
-                            _k_l = _k_jour[_k_jour["id"] == _k_id].iloc[0]
-                            _k_ed = _kine_champs(f"med_kine_ed_{_k_id}", _k_l.to_dict(), _kines_j)
-                            _kb1, _kb2 = st.columns(2)
-                            if _kb1.button("💾 Enregistrer", type="primary", key=f"med_kine_save_{_k_id}", width="stretch"):
-                                _k_err = enregistrer_seance_kine({"date": _med_dialog_date, "joueuse": _k_l["joueuse"],
-                                                                  **_k_ed}, user_profile, seance_id=_k_id)
-                                if _k_err:
-                                    st.error(_k_err)
-                                else:
-                                    st.success("Séance mise à jour.")
-                                    st.rerun()
-                            if _kb2.button("🗑️ Supprimer", key=f"med_kine_del_{_k_id}", width="stretch"):
-                                if supprimer_seance_kine(_k_id):
-                                    st.success("Séance supprimée.")
-                                    st.rerun()
-                                else:
-                                    st.error("Échec de la suppression.")
-
-                        st.divider()
-                        if st.button("Fermer", key="med_dialog_close"):
-                            st.session_state.pop("_med_dialog_date", None)
-                            st.session_state.pop("_active_dialog_id", None)
+                    _mnc1, _mnc2, _mnc3, _mnc4 = st.columns([1, 2, 3, 1])
+                    with _mnc1:
+                        if st.button("◀", key="med_cal_prev_month", width="stretch"):
+                            _m, _y = st.session_state["_med_cal_month"] - 1, st.session_state["_med_cal_year"]
+                            if _m < 1:
+                                _m, _y = 12, _y - 1
+                            st.session_state["_med_cal_month"], st.session_state["_med_cal_year"] = _m, _y
+                            st.rerun()
+                    with _mnc2:
+                        _med_years_avail = sorted({d.year for d in _med_dates} | {_med_today.year, st.session_state["_med_cal_year"]})
+                        st.session_state["_med_cal_year"] = st.selectbox(
+                            "Année", _med_years_avail,
+                            index=_med_years_avail.index(st.session_state["_med_cal_year"]),
+                            key="med_cal_year_sel", label_visibility="collapsed",
+                        )
+                    with _mnc3:
+                        st.markdown(
+                            f"<div style='text-align:center;font-family:Oswald,sans-serif;font-size:18px;"
+                            f"font-weight:600;letter-spacing:0.05em;padding-top:6px;color:#FFFFFF'>"
+                            f"{_MED_MOIS_FR[st.session_state['_med_cal_month'] - 1]} {st.session_state['_med_cal_year']}</div>",
+                            unsafe_allow_html=True
+                        )
+                    with _mnc4:
+                        if st.button("▶", key="med_cal_next_month", width="stretch"):
+                            _m, _y = st.session_state["_med_cal_month"] + 1, st.session_state["_med_cal_year"]
+                            if _m > 12:
+                                _m, _y = 1, _y + 1
+                            st.session_state["_med_cal_month"], st.session_state["_med_cal_year"] = _m, _y
                             st.rerun()
 
-                    _medical_dialog()
+                    _med_year, _med_month = st.session_state["_med_cal_year"], st.session_state["_med_cal_month"]
+
+                    _calmod.setfirstweekday(_calmod.MONDAY)
+                    _med_weeks = _calmod.monthcalendar(_med_year, _med_month)
+
+                    _mhcols = st.columns(7)
+                    for _mhc, _mlbl in zip(_mhcols, _MED_JOURS_FR):
+                        _mhc.markdown(
+                            f"<div style='text-align:center;font-size:11px;color:#9FB8D8;"
+                            f"font-weight:600;text-transform:uppercase'>{_mlbl}</div>",
+                            unsafe_allow_html=True
+                        )
+
+                    for _mweek in _med_weeks:
+                        _mwcols = st.columns(7)
+                        for _mwc, _mday in zip(_mwcols, _mweek):
+                            with _mwc:
+                                if _mday == 0:
+                                    st.write("")
+                                    continue
+                                _md_date = date(_med_year, _med_month, _mday)
+                                _has_data = _md_date in _med_dates
+                                _is_sel = st.session_state.get("_med_dialog_date") == _md_date
+                                if st.button(
+                                    f"{'🩺 ' if _has_data else ''}{_mday}", key=f"med_day_{_md_date.isoformat()}",
+                                    type="primary" if _is_sel else "secondary",
+                                    width="stretch",
+                                ):
+                                    # Pas de st.rerun() explicite : le clic déclenche déjà un rerun
+                                    # naturel, le bloc dialog ci-dessous relit _med_dialog_date dans
+                                    # ce même rerun (même raisonnement que pour Présence).
+                                    st.session_state["_med_dialog_date"] = _md_date
+                                    st.session_state["_active_dialog_id"] = "medical"
+
+                    st.caption("🩺 Jour avec visite(s) médicale(s) ou séance(s) de kiné — clique sur une date pour "
+                               "saisir/consulter (professionnel « Kiné » : trame du classeur de suivi kiné).")
+                    with st.expander("📥 Importer le classeur de suivi kiné (historique des séances)"):
+                        render_kine_import(_med_kine_df, user_profile)
+
+                    _med_dialog_date = st.session_state.get("_med_dialog_date")
+                    if _med_dialog_date and st.session_state.get("_active_dialog_id") == "medical":
+                        _med_roster = _med_get_roster()
+                        _med_date_iso = _med_dialog_date.isoformat()
+
+                        def _medical_fermer():  # fermeture par la croix
+                            st.session_state.pop("_med_dialog_date", None)
+                            st.session_state.pop("_active_dialog_id", None)
+
+                        @st.dialog(f"Visites médicales du {_med_dialog_date.strftime('%d/%m/%Y')}", on_dismiss=_medical_fermer,
+                                   width="large")
+                        def _medical_dialog():
+                            st.markdown("#### Ajouter une visite")
+                            _ma1, _ma2 = st.columns(2)
+                            _ma_joueuse = _ma1.selectbox("Joueuse", _med_roster, key="med_add_joueuse")
+                            _ma_pro = _ma2.selectbox("Professionnel", ["Kiné"] if _med_niveau == _MU.KINE
+                                                     else MEDICAL_PROFESSIONNELS, key="med_add_pro")
+                            if _ma_pro == "Kiné":
+                                # Séance de kiné / réathlétisation : trame de l'onglet « Saisie Séances »
+                                # du classeur de suivi kiné (table seances_kine).
+                                import kine_utils as _KU
+                                _kines = _KU.KINES + sorted(set(_med_kine_df["praticien"].dropna()) - set(_KU.KINES)) \
+                                    if not _med_kine_df.empty else list(_KU.KINES)
+                                _k_prec = (_med_kine_df[_med_kine_df["joueuse"] == _ma_joueuse]
+                                           if not _med_kine_df.empty else pd.DataFrame())
+                                _k_def = {}
+                                if not _k_prec.empty:
+                                    _kp = _k_prec.iloc[0]
+                                    _k_def = {k: _kp.get(k) for k in ("action", "zone", "type_blessure", "praticien")}
+                                    st.caption(f"Dernière séance : {_kp['date']:%d/%m/%Y} · {_kp.get('action') or ''} · "
+                                               f"{_kp.get('zone') or ''} · lendemain : {_kp.get('statut') or '—'} "
+                                               "(zone, blessure et kiné repris par défaut)")
+                                _k_champs = _kine_champs(f"med_add_kine_{_ma_joueuse}", _k_def, _kines)
+                                if st.button("➕ Ajouter la séance", type="primary", key="med_add_kine_btn"):
+                                    _k_err = enregistrer_seance_kine({"date": _med_dialog_date, "joueuse": _ma_joueuse,
+                                                                      **_k_champs}, user_profile)
+                                    if _k_err:
+                                        st.error(_k_err)
+                                    else:
+                                        st.success(f"Séance de kiné ajoutée pour {_ma_joueuse}.")
+                                        st.rerun()
+                            else:
+                                _ma_soin = _ma1.selectbox("Type de soin", MEDICAL_TYPES_SOIN, key="med_add_soin")
+                                if _ma_soin == "Autre":
+                                    _ma_soin = st.text_input("Préciser le type de soin", key="med_add_soin_libre")
+                                _ma_zone = _ma2.selectbox("Partie du corps", MEDICAL_ZONES_CORPS, key="med_add_zone")
+                                _ma_arret = st.number_input("Durée de l'arrêt complet (jours, 0 si aucun)",
+                                                             min_value=0, value=0, step=1, key="med_add_arret")
+                                _ma_com = st.text_area("Commentaire (facultatif)", key="med_add_com")
+                                _ma_rdv, _ma_rdv_err = medical_rdv_inputs("med_add")
+                                _ma_dos, _ma_nv = consultation_champs(f"med_add_dos_{_ma_joueuse}", _ma_joueuse,
+                                                                      _med_dialog_date, _ma_zone, _med_pathos)
+
+                                if st.button("➕ Ajouter", type="primary", key="med_add_btn"):
+                                    if _ma_soin == "Autre" or not str(_ma_soin).strip():
+                                        st.warning("Précise un type de soin.")
+                                    elif _ma_rdv_err:
+                                        st.warning(_ma_rdv_err)
+                                    elif _ma_nv is not None or any(v is not None for v in _ma_dos.values()):
+                                        # Champs du dossier renseignés : consultation enrichie
+                                        _err = enregistrer_consultation(
+                                            {**(_ma_rdv or {}), "joueuse": _ma_joueuse, "date": _med_date_iso,
+                                             "professionnel": _ma_pro, "type_soin": str(_ma_soin).strip(),
+                                             "partie_corps": _ma_zone, "duree_arret_jours": int(_ma_arret or 0),
+                                             "commentaire": (_ma_com or "").strip() or None},
+                                            _ma_dos, _ma_nv, user_profile)
+                                        if _err:
+                                            st.error(_err)
+                                        else:
+                                            st.success(f"Visite ajoutée pour {_ma_joueuse}.")
+                                            st.rerun()
+                                    else:
+                                        if insert_visite_medicale(
+                                            joueuse=_ma_joueuse, date_iso=_med_date_iso, professionnel=_ma_pro,
+                                            type_soin=str(_ma_soin).strip(), partie_corps=_ma_zone,
+                                            duree_arret_jours=_ma_arret, commentaire=_ma_com, rdv=_ma_rdv,
+                                        ):
+                                            st.success(f"Visite ajoutée pour {_ma_joueuse}.")
+                                            st.rerun()
+                                        else:
+                                            st.error(_MED_RDV_ERREUR if _ma_rdv else
+                                                     "Échec de l'enregistrement (Supabase indisponible ?).")
+
+                            st.divider()
+                            st.markdown("#### Visites déjà enregistrées ce jour")
+                            _med_day_visits = medical_visits_for_date(_med_df, _med_dialog_date)
+                            if _med_day_visits.empty:
+                                st.caption("Aucune visite enregistrée.")
+                            elif _med_niveau == _MU.KINE:
+                                # Kiné : visites du jour en lecture (sans édition)
+                                for _, _vr in _med_day_visits.iterrows():
+                                    st.markdown(f"**{_esc(_vr['joueuse'])}** — {_esc(_vr['professionnel'])} — "
+                                                f"{_esc(_vr['type_soin'] or '')} — {_esc(_vr.get('partie_corps') or '')}"
+                                                + (f" · {_etat_badge(_vr['conclusion'])}" if _med_val(_vr, "conclusion") else ""),
+                                                unsafe_allow_html=True)
+                            else:
+                                def _med_row_label(r):
+                                    _rdv = " — 📌 Rdv complémentaire" if r.get("rdv_complementaire") == True else ""  # == : numpy.bool_ / NaN
+                                    return f"{r['joueuse']} — {r['professionnel']} — {r['type_soin']}{_rdv}"
+                                _med_options = {_med_row_label(r): int(r["id"]) for _, r in _med_day_visits.iterrows()}
+                                _med_choix = st.selectbox("Visite", list(_med_options.keys()), key="med_edit_pick")
+                                _med_vid = _med_options[_med_choix]
+                                _med_ligne = _med_day_visits[_med_day_visits["id"] == _med_vid].iloc[0]
+
+                                _me1, _me2 = st.columns(2)
+                                _me_joueuse = _me1.selectbox(
+                                    "Joueuse", _med_roster,
+                                    index=_med_roster.index(_med_ligne["joueuse"]) if _med_ligne["joueuse"] in _med_roster else 0,
+                                    key=f"med_ed_joueuse_{_med_vid}",
+                                )
+                                _me_pro = _me2.selectbox(
+                                    "Professionnel", MEDICAL_PROFESSIONNELS,
+                                    index=MEDICAL_PROFESSIONNELS.index(_med_ligne["professionnel"]) if _med_ligne["professionnel"] in MEDICAL_PROFESSIONNELS else 0,
+                                    key=f"med_ed_pro_{_med_vid}",
+                                )
+                                _me_zone = _me1.selectbox(
+                                    "Partie du corps", MEDICAL_ZONES_CORPS,
+                                    index=MEDICAL_ZONES_CORPS.index(_med_ligne["partie_corps"]) if _med_ligne["partie_corps"] in MEDICAL_ZONES_CORPS else 0,
+                                    key=f"med_ed_zone_{_med_vid}",
+                                )
+                                _me_arret = _me2.number_input(
+                                    "Durée de l'arrêt (jours)", min_value=0,
+                                    value=int(_med_ligne["duree_arret_jours"]) if pd.notna(_med_ligne["duree_arret_jours"]) else 0,
+                                    step=1, key=f"med_ed_arret_{_med_vid}",
+                                )
+                                _me_soin = st.text_input("Type de soin", value=_med_ligne["type_soin"] or "",
+                                                          key=f"med_ed_soin_{_med_vid}")
+                                _me_com = st.text_area(
+                                    "Commentaire",
+                                    value=_med_ligne["commentaire"] if pd.notna(_med_ligne["commentaire"]) else "",
+                                    key=f"med_ed_com_{_med_vid}",
+                                )
+                                _me_rdv, _me_rdv_err = medical_rdv_inputs(f"med_ed_{_med_vid}", _med_ligne)
+                                _me_dos, _me_nv = (consultation_champs(f"med_ed_dos_{_med_vid}", _me_joueuse, _med_dialog_date,
+                                                                       _me_zone, _med_pathos, _med_ligne)
+                                                   if _me_pro != "Kiné" else ({}, None))
+
+                                _meb1, _meb2 = st.columns(2)
+                                if _meb1.button("💾 Enregistrer", type="primary", key=f"med_ed_save_{_med_vid}", width="stretch"):
+                                    if _me_rdv_err:
+                                        st.warning(_me_rdv_err)
+                                    elif _me_nv is not None or any(v is not None for v in _me_dos.values()) \
+                                            or any(_med_val(_med_ligne, c) is not None for c in _me_dos):
+                                        _err = enregistrer_consultation(
+                                            {**(_me_rdv or {}), "joueuse": _me_joueuse, "professionnel": _me_pro,
+                                             "type_soin": (_me_soin or "").strip() or _med_ligne["type_soin"],
+                                             "partie_corps": _me_zone, "duree_arret_jours": int(_me_arret),
+                                             "commentaire": _me_com.strip() or None},
+                                            _me_dos, _me_nv, user_profile, visite_id=_med_vid)
+                                        if _err:
+                                            st.error(_err)
+                                        else:
+                                            st.success("Visite mise à jour.")
+                                            st.rerun()
+                                    elif update_visite_medicale(
+                                        _med_vid, joueuse=_me_joueuse, professionnel=_me_pro,
+                                        type_soin=(_me_soin or "").strip() or _med_ligne["type_soin"],
+                                        partie_corps=_me_zone, duree_arret_jours=int(_me_arret),
+                                        commentaire=_me_com.strip() or None, **(_me_rdv or {}),
+                                    ):
+                                        st.success("Visite mise à jour.")
+                                        st.rerun()
+                                    else:
+                                        st.error(_MED_RDV_ERREUR if _me_rdv else "Échec de la mise à jour.")
+                                if _meb2.button("🗑️ Supprimer", key=f"med_ed_del_{_med_vid}", width="stretch"):
+                                    if delete_visite_medicale(_med_vid):
+                                        st.success("Visite supprimée.")
+                                        st.rerun()
+                                    else:
+                                        st.error("Échec de la suppression.")
+
+                            st.divider()
+                            st.markdown("#### Séances de kiné ce jour")
+                            _k_jour = (_med_kine_df[_med_kine_df["date"].dt.date == _med_dialog_date]
+                                       if not _med_kine_df.empty else pd.DataFrame())
+                            if _k_jour.empty:
+                                st.caption("Aucune séance de kiné enregistrée.")
+                            else:
+                                import kine_utils as _KU
+                                _kines_j = _KU.KINES + sorted(set(_med_kine_df["praticien"].dropna()) - set(_KU.KINES))
+                                _k_opts = {f"{r['joueuse']} — {r.get('action') or ''} — {r.get('zone') or ''} — "
+                                           f"{r.get('praticien') or ''}": int(r["id"]) for _, r in _k_jour.iterrows()}
+                                _k_choix = st.selectbox("Séance", list(_k_opts), key="med_kine_edit_pick")
+                                _k_id = _k_opts[_k_choix]
+                                _k_l = _k_jour[_k_jour["id"] == _k_id].iloc[0]
+                                _k_ed = _kine_champs(f"med_kine_ed_{_k_id}", _k_l.to_dict(), _kines_j)
+                                _kb1, _kb2 = st.columns(2)
+                                if _kb1.button("💾 Enregistrer", type="primary", key=f"med_kine_save_{_k_id}", width="stretch"):
+                                    _k_err = enregistrer_seance_kine({"date": _med_dialog_date, "joueuse": _k_l["joueuse"],
+                                                                      **_k_ed}, user_profile, seance_id=_k_id)
+                                    if _k_err:
+                                        st.error(_k_err)
+                                    else:
+                                        st.success("Séance mise à jour.")
+                                        st.rerun()
+                                if _kb2.button("🗑️ Supprimer", key=f"med_kine_del_{_k_id}", width="stretch"):
+                                    if supprimer_seance_kine(_k_id):
+                                        st.success("Séance supprimée.")
+                                        st.rerun()
+                                    else:
+                                        st.error("Échec de la suppression.")
+
+                            st.divider()
+                            if st.button("Fermer", key="med_dialog_close"):
+                                st.session_state.pop("_med_dialog_date", None)
+                                st.session_state.pop("_active_dialog_id", None)
+                                st.rerun()
+
+                        _medical_dialog()
 
             # ── Mesures ──────────────────────────────────────────────────────
             with _med_tab_mesures:
@@ -19013,115 +19404,116 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                                 st.error("Échec de la suppression.")
 
             # ── Bilan ────────────────────────────────────────────────────────
-            with _med_tab_bilan:
-                # Visites médicales + séances de kiné cumulées (zones du classeur ramenées à celles
-                # du schéma corporel par kine_utils.zone_corps).
-                import kine_utils as _KU
-                if _med_df.empty and _med_kine_df.empty:
-                    st.info("Aucune visite médicale ni séance de kiné enregistrée pour l'instant.")
-                else:
-                    st.markdown("#### Synthèse équipe")
-                    _syn = medical_team_summary(_med_df)
-                    _kst = _KU.statut_equipe(_med_kine_df)
-                    if not _kst.empty:
-                        _kst = _kst.rename(columns={"Total": "Séances kiné", "Dernière séance": "Dernière séance kiné",
-                                                    "Disponibilité": "Dispo. lendemain", "Zone": "Zone kiné",
-                                                    "7 j": "Kiné 7 j"})[
-                            ["Joueuse", "Séances kiné", "Kiné 7 j", "Dernière séance kiné", "Dispo. lendemain", "Zone kiné"]]
-                        _syn = _syn.merge(_kst, on="Joueuse", how="outer")
-                        for _c in ("Nb visites", "Jours d'arrêt", "Séances kiné", "Kiné 7 j"):
-                            if _c in _syn.columns:
-                                _syn[_c] = pd.to_numeric(_syn[_c], errors="coerce").fillna(0).astype(int)
-                        _o = {"Indisponible": 0, "À réévaluer": 1}
-                        _syn["_o"] = _syn["Dispo. lendemain"].map(_o).fillna(2)
-                        _syn = _syn.sort_values(["_o", "Séances kiné", "Nb visites"], ascending=[True, False, False]) \
-                            .drop(columns="_o").reset_index(drop=True)
-                        _syn["Dispo. lendemain"] = _syn["Dispo. lendemain"].fillna("")
-                        _syn["Zone kiné"] = _syn["Zone kiné"].fillna("")
-
-                        def _col_dispo(v):
-                            _c = _KINE_COUL_DISPO.get(v)
-                            return f"color:{_c};font-weight:700;" if _c else ""
-                        _sty = _syn.style
-                        _sty = (_sty.map if hasattr(_sty, "map") else _sty.applymap)(_col_dispo, subset=["Dispo. lendemain"])
-                        st.dataframe(_sty, width="stretch", hide_index=True, column_config={
-                            "Dernière séance kiné": st.column_config.DateColumn(format="DD/MM/YYYY")})
-                        st.caption("Dispo. lendemain : disponibilité indiquée à la dernière séance de kiné. "
-                                   "Kiné 7 j : séances des 7 derniers jours.")
+            if _med_tab_bilan is not None:
+                with _med_tab_bilan:
+                    # Visites médicales + séances de kiné cumulées (zones du classeur ramenées à celles
+                    # du schéma corporel par kine_utils.zone_corps).
+                    import kine_utils as _KU
+                    if _med_df.empty and _med_kine_df.empty:
+                        st.info("Aucune visite médicale ni séance de kiné enregistrée pour l'instant.")
                     else:
-                        st.dataframe(_syn, width="stretch", hide_index=True)
+                        st.markdown("#### Synthèse équipe")
+                        _syn = medical_team_summary(_med_df)
+                        _kst = _KU.statut_equipe(_med_kine_df)
+                        if not _kst.empty:
+                            _kst = _kst.rename(columns={"Total": "Séances kiné", "Dernière séance": "Dernière séance kiné",
+                                                        "Disponibilité": "Dispo. lendemain", "Zone": "Zone kiné",
+                                                        "7 j": "Kiné 7 j"})[
+                                ["Joueuse", "Séances kiné", "Kiné 7 j", "Dernière séance kiné", "Dispo. lendemain", "Zone kiné"]]
+                            _syn = _syn.merge(_kst, on="Joueuse", how="outer")
+                            for _c in ("Nb visites", "Jours d'arrêt", "Séances kiné", "Kiné 7 j"):
+                                if _c in _syn.columns:
+                                    _syn[_c] = pd.to_numeric(_syn[_c], errors="coerce").fillna(0).astype(int)
+                            _o = {"Indisponible": 0, "À réévaluer": 1}
+                            _syn["_o"] = _syn["Dispo. lendemain"].map(_o).fillna(2)
+                            _syn = _syn.sort_values(["_o", "Séances kiné", "Nb visites"], ascending=[True, False, False]) \
+                                .drop(columns="_o").reset_index(drop=True)
+                            _syn["Dispo. lendemain"] = _syn["Dispo. lendemain"].fillna("")
+                            _syn["Zone kiné"] = _syn["Zone kiné"].fillna("")
 
-                    st.divider()
-                    st.markdown("#### Détail par joueuse")
-                    _med_roster_bilan = _med_get_roster()
-                    _avec = set(_med_df["joueuse"]) if not _med_df.empty else set()
-                    _avec |= set(_med_kine_df["joueuse"]) if not _med_kine_df.empty else set()
-                    _med_players_with_data = [p for p in _med_roster_bilan if p in _avec]
-                    if not _med_players_with_data:
-                        st.info("Aucune joueuse de l'effectif n'a de visite ou de séance enregistrée.")
-                    else:
-                        _med_bilan_player = st.selectbox("Joueuse", _med_players_with_data, key="med_bilan_player_sel")
-                        _med_summary = medical_player_summary(_med_df, _med_bilan_player)
-                        _dk = (_med_kine_df[_med_kine_df["joueuse"] == _med_bilan_player]
-                               if not _med_kine_df.empty else pd.DataFrame())
-                        _kres = _KU.resume_joueuse(_dk)
-
-                        _mc1, _mc2, _mc3, _mc4 = st.columns(4)
-                        _mc1.metric("Visites médicales", _med_summary["nb_visites"])
-                        _mc2.metric("Jours d'arrêt total", _med_summary["jours_arret"])
-                        _mc3.metric("Séances kiné", _kres["n"])
-                        _mc4.metric("Dispo. lendemain", _kres["dispo"] or "—")
-
-                        # Zones : visites + séances kiné (zone du classeur → zone du schéma)
-                        _dk_corps = _dk.assign(_corps=_dk["zone"].map(_KU.zone_corps)) if not _dk.empty else _dk
-                        _zones_tot = Counter(_med_summary["zones"])
-                        if not _dk.empty:
-                            _zones_tot.update(_dk_corps["_corps"].dropna().tolist())
-
-                        # Schéma interactif : clic sur une pastille (ou choix dans la liste) →
-                        # détail des visites et séances de kiné de cette zone.
-                        _med_fig = medical_body_figure(dict(_zones_tot))
-                        if _med_fig is None:
-                            st.caption("Aucune zone du corps enregistrée pour cette joueuse.")
+                            def _col_dispo(v):
+                                _c = _KINE_COUL_DISPO.get(v)
+                                return f"color:{_c};font-weight:700;" if _c else ""
+                            _sty = _syn.style
+                            _sty = (_sty.map if hasattr(_sty, "map") else _sty.applymap)(_col_dispo, subset=["Dispo. lendemain"])
+                            st.dataframe(_sty, width="stretch", hide_index=True, column_config={
+                                "Dernière séance kiné": st.column_config.DateColumn(format="DD/MM/YYYY")})
+                            st.caption("Dispo. lendemain : disponibilité indiquée à la dernière séance de kiné. "
+                                       "Kiné 7 j : séances des 7 derniers jours.")
                         else:
-                            _k_zone = f"med_bilan_zone_{_med_bilan_player}"
-                            _ev = st.plotly_chart(_med_fig, width="stretch", on_select="rerun",
-                                                  selection_mode="points", key=f"med_body_{_med_bilan_player}",
-                                                  config={"displayModeBar": False})
-                            try:
-                                _pts = _ev.selection.points if _ev else []
-                            except Exception:
-                                _pts = []
-                            _clic = next((p.get("customdata") for p in _pts if p.get("customdata")), None)
-                            if isinstance(_clic, (list, tuple)):
-                                _clic = _clic[0] if _clic else None
-                            _zones_j = sorted(_zones_tot.items(), key=lambda kv: (-kv[1], kv[0]))
-                            _zone_opts = [z for z, _ in _zones_j]
-                            if _clic in _zone_opts:
-                                st.session_state[_k_zone] = _clic
-                            if st.session_state.get(_k_zone) not in _zone_opts:
-                                st.session_state[_k_zone] = _zone_opts[0]
-                            _zone_sel = st.selectbox(
-                                "Zone (ou cliquer sur une pastille)", _zone_opts, key=_k_zone,
-                                format_func=lambda z: f"{z} · {_zones_tot[z]}")
-                            _dfz = (_med_df[(_med_df["joueuse"] == _med_bilan_player) & (_med_df["partie_corps"] == _zone_sel)]
-                                    if not _med_df.empty else pd.DataFrame())
-                            _dkz = _dk_corps[_dk_corps["_corps"] == _zone_sel] if not _dk.empty else pd.DataFrame()
-                            _arr = (int(pd.to_numeric(_dfz["duree_arret_jours"], errors="coerce").fillna(0).sum())
-                                    if not _dfz.empty else 0)
-                            st.markdown(f"**{_zone_sel}** — {len(_dfz)} visite(s) médicale(s), {len(_dkz)} séance(s) de kiné"
-                                        + (f" · {_arr} jour(s) d'arrêt" if _arr else ""))
-                            if not _dfz.empty:
-                                st.markdown(medical_zone_detail_html(_dfz), unsafe_allow_html=True)
-                            if not _dkz.empty:
-                                with st.expander(f"Séances de kiné · {_zone_sel} ({len(_dkz)})", expanded=_dfz.empty):
-                                    st.markdown("".join(_kine_carte_html(r) for _, r in _dkz.iterrows()),
-                                                unsafe_allow_html=True)
+                            st.dataframe(_syn, width="stretch", hide_index=True)
 
-                        if not _dk.empty:
-                            st.divider()
-                            st.markdown("#### Séances de kiné")
-                            render_kine_joueuse(_dk, _med_bilan_player)
+                        st.divider()
+                        st.markdown("#### Détail par joueuse")
+                        _med_roster_bilan = _med_get_roster()
+                        _avec = set(_med_df["joueuse"]) if not _med_df.empty else set()
+                        _avec |= set(_med_kine_df["joueuse"]) if not _med_kine_df.empty else set()
+                        _med_players_with_data = [p for p in _med_roster_bilan if p in _avec]
+                        if not _med_players_with_data:
+                            st.info("Aucune joueuse de l'effectif n'a de visite ou de séance enregistrée.")
+                        else:
+                            _med_bilan_player = st.selectbox("Joueuse", _med_players_with_data, key="med_bilan_player_sel")
+                            _med_summary = medical_player_summary(_med_df, _med_bilan_player)
+                            _dk = (_med_kine_df[_med_kine_df["joueuse"] == _med_bilan_player]
+                                   if not _med_kine_df.empty else pd.DataFrame())
+                            _kres = _KU.resume_joueuse(_dk)
+
+                            _mc1, _mc2, _mc3, _mc4 = st.columns(4)
+                            _mc1.metric("Visites médicales", _med_summary["nb_visites"])
+                            _mc2.metric("Jours d'arrêt total", _med_summary["jours_arret"])
+                            _mc3.metric("Séances kiné", _kres["n"])
+                            _mc4.metric("Dispo. lendemain", _kres["dispo"] or "—")
+
+                            # Zones : visites + séances kiné (zone du classeur → zone du schéma)
+                            _dk_corps = _dk.assign(_corps=_dk["zone"].map(_KU.zone_corps)) if not _dk.empty else _dk
+                            _zones_tot = Counter(_med_summary["zones"])
+                            if not _dk.empty:
+                                _zones_tot.update(_dk_corps["_corps"].dropna().tolist())
+
+                            # Schéma interactif : clic sur une pastille (ou choix dans la liste) →
+                            # détail des visites et séances de kiné de cette zone.
+                            _med_fig = medical_body_figure(dict(_zones_tot))
+                            if _med_fig is None:
+                                st.caption("Aucune zone du corps enregistrée pour cette joueuse.")
+                            else:
+                                _k_zone = f"med_bilan_zone_{_med_bilan_player}"
+                                _ev = st.plotly_chart(_med_fig, width="stretch", on_select="rerun",
+                                                      selection_mode="points", key=f"med_body_{_med_bilan_player}",
+                                                      config={"displayModeBar": False})
+                                try:
+                                    _pts = _ev.selection.points if _ev else []
+                                except Exception:
+                                    _pts = []
+                                _clic = next((p.get("customdata") for p in _pts if p.get("customdata")), None)
+                                if isinstance(_clic, (list, tuple)):
+                                    _clic = _clic[0] if _clic else None
+                                _zones_j = sorted(_zones_tot.items(), key=lambda kv: (-kv[1], kv[0]))
+                                _zone_opts = [z for z, _ in _zones_j]
+                                if _clic in _zone_opts:
+                                    st.session_state[_k_zone] = _clic
+                                if st.session_state.get(_k_zone) not in _zone_opts:
+                                    st.session_state[_k_zone] = _zone_opts[0]
+                                _zone_sel = st.selectbox(
+                                    "Zone (ou cliquer sur une pastille)", _zone_opts, key=_k_zone,
+                                    format_func=lambda z: f"{z} · {_zones_tot[z]}")
+                                _dfz = (_med_df[(_med_df["joueuse"] == _med_bilan_player) & (_med_df["partie_corps"] == _zone_sel)]
+                                        if not _med_df.empty else pd.DataFrame())
+                                _dkz = _dk_corps[_dk_corps["_corps"] == _zone_sel] if not _dk.empty else pd.DataFrame()
+                                _arr = (int(pd.to_numeric(_dfz["duree_arret_jours"], errors="coerce").fillna(0).sum())
+                                        if not _dfz.empty else 0)
+                                st.markdown(f"**{_zone_sel}** — {len(_dfz)} visite(s) médicale(s), {len(_dkz)} séance(s) de kiné"
+                                            + (f" · {_arr} jour(s) d'arrêt" if _arr else ""))
+                                if not _dfz.empty:
+                                    st.markdown(medical_zone_detail_html(_dfz), unsafe_allow_html=True)
+                                if not _dkz.empty:
+                                    with st.expander(f"Séances de kiné · {_zone_sel} ({len(_dkz)})", expanded=_dfz.empty):
+                                        st.markdown("".join(_kine_carte_html(r) for _, r in _dkz.iterrows()),
+                                                    unsafe_allow_html=True)
+
+                            if not _dk.empty:
+                                st.divider()
+                                st.markdown("#### Séances de kiné")
+                                render_kine_joueuse(_dk, _med_bilan_player)
 
     # ══════════════════════════════════════════════════════
     # PAGE STAFF PRO
