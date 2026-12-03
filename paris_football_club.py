@@ -1822,20 +1822,48 @@ def _etat_badge(etat: str) -> str:
             f"font-weight:700;font-size:12.5px'>{_esc(etat)}</span>")
 
 
-def render_etat_effectif(visites: pd.DataFrame, pathos: pd.DataFrame, roster: list, niveau: str = "staff") -> None:
-    """Résumé partageable avec tout le staff : état, localisation, côté, retour prévu (sans le
-    contenu des consultations)."""
+def render_disponibilites(visites: pd.DataFrame, kine: pd.DataFrame, roster: list) -> None:
+    """Disponibles / aménagées / indisponibles aujourd'hui (médecin + kiné croisés) et projection
+    semaine par semaine sur 3 mois (retour prévu + marge)."""
     import medical_utils as MU
-    st.caption("Résumé partagé avec tout le staff : état de la joueuse, localisation, côté et date de retour "
-               "prévue. Le contenu des consultations reste réservé au staff médical.")
+    d = MU.disponibilites(visites, kine, roster)
+    n = d["Statut"].value_counts()
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Effectif", len(d))
+    c2.metric("✅ Disponibles", int(n.get(MU.DISPONIBLE, 0)))
+    c3.metric("🟦 Terrain aménagé", int(n.get(MU.AMENAGEE, 0)))
+    c4.metric("⛔ Indisponibles", int(n.get(MU.INDISPONIBLE, 0)),
+              help="Conclusion du médecin (Off, soins kiné, réathlé) ou séance de kiné de moins de 14 jours "
+                   "« Indisponible » / « À réévaluer » plus récente que la dernière consultation.")
+    with st.expander("📈 Évolution prévue sur 3 mois", expanded=False):
+        _marge = st.slider("Marge de sécurité ajoutée aux dates de retour (jours)", 0, 42, 14, 7, key="dispo_marge")
+        p = MU.projection_disponibilites(d, semaines=13, marge_jours=_marge)
+        _f = go.Figure()
+        for col, coul in (("Disponibles", "#2ECC71"), ("Aménagées", "#7FD3F7"), ("Indisponibles", "#E74C3C")):
+            _f.add_trace(go.Bar(x=pd.to_datetime(p["Semaine du"]), y=p[col], name=col, marker_color=coul,
+                                hovertemplate="Semaine du %{x|%d/%m} : %{y}<extra>" + col + "</extra>"))
+        _f.update_layout(barmode="stack", height=280, margin=dict(l=10, r=10, t=10, b=10),
+                         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", font=dict(color="#C8D8E8"),
+                         yaxis=dict(title="Joueuses", gridcolor="#1A3A6A"),
+                         xaxis=dict(gridcolor="#1A3A6A", tickformat="%d/%m"), legend=dict(orientation="h", y=-0.2))
+        st.plotly_chart(_f, width="stretch", config={"displayModeBar": False})
+        _nd = d[(d["Statut"] != MU.DISPONIBLE) & d["Retour prévu"].isna()]
+        st.caption(f"Une joueuse redevient disponible à sa date de retour prévue + {_marge} jours."
+                   + (f" Sans date de retour (restent dans leur statut sur toute la période) : "
+                      f"{', '.join(_nd['Joueuse'])}." if not _nd.empty else ""))
+
+
+def render_etat_effectif(visites: pd.DataFrame, pathos: pd.DataFrame, roster: list, niveau: str = "staff",
+                         kine: pd.DataFrame = None) -> None:
+    """Résumé partageable avec tout le staff : disponibilités, état, localisation, côté, retour
+    prévu (sans le contenu des consultations)."""
+    import medical_utils as MU
+    st.caption("Résumé partagé avec tout le staff : disponibilités, état de la joueuse, localisation, côté et date "
+               "de retour prévue. Le contenu des consultations reste réservé au staff médical.")
+    render_disponibilites(visites, kine, roster)
     _render_rdv_examens(visites, niveau)
     r = MU.resume_staff(visites, pathos, roster)
-    _dispo = len(roster) - len(r)
-    c1, c2, c3 = st.columns(3)
-    c1.metric("Joueuses suivies", len(r))
-    c2.metric("Indisponibles", int((~r["État"].isin(MU.ETATS_DISPONIBLES | MU.ETATS_PARTIELS)).sum()) if not r.empty else 0,
-              help="Off, soins kiné, réathlé ou à évaluer")
-    c3.metric("Sans restriction", _dispo)
+    st.markdown(f"**🩺 Joueuses en soins ou en reprise** ({len(r)})")
     if r.empty:
         st.success("Aucune joueuse en soins ou en reprise.")
         return
@@ -19329,7 +19357,7 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                     ["📅 Calendrier", "🗂️ Dossier", "🩺 État de l'effectif", "📏 Mesures", "📊 Bilan"])
 
             with _med_tab_etat:
-                render_etat_effectif(_med_df, _med_pathos, _med_get_roster(), _med_niveau)
+                render_etat_effectif(_med_df, _med_pathos, _med_get_roster(), _med_niveau, _med_kine_df)
 
             if _med_tab_dossier is not None:
                 with _med_tab_dossier:

@@ -124,6 +124,66 @@ def resume_staff(visites: pd.DataFrame, pathologies: pd.DataFrame, effectif: lis
     return out
 
 
+# ── Disponibilités de l'effectif ────────────────────────────────────────────
+DISPONIBLE, AMENAGEE, INDISPONIBLE = "Disponible", "Aménagée", "Indisponible"
+KINE_RECENT_JOURS = 14  # une séance kiné plus vieille ne dit plus rien de l'état actuel
+
+
+def disponibilites(visites: pd.DataFrame, kine: pd.DataFrame, effectif: list,
+                   aujourd_hui: Optional[date] = None) -> pd.DataFrame:
+    """Statut de chaque joueuse de l'Effectif : Disponible / Aménagée (terrain aménagé) /
+    Indisponible, avec la date de retour prévue et l'origine de l'information.
+    Référence = conclusion de la dernière consultation ; une séance kiné plus récente (moins de
+    14 jours) avec « Indisponible » ou « À réévaluer » rend la joueuse indisponible ; sans
+    conclusion, la dernière séance kiné récente décide ; sinon disponible."""
+    t = aujourd_hui or date.today()
+    rows = []
+    for j in effectif:
+        e = etat_actuel(visites, j, t)
+        k = pd.DataFrame()
+        if kine is not None and not kine.empty:
+            k = kine[(kine["joueuse"] == j) & (pd.to_datetime(kine["date"]).dt.date <= t)]
+        k_last = k.assign(_d=pd.to_datetime(k["date"])).sort_values(["_d"] + (["id"] if "id" in k.columns else [])).iloc[-1] \
+            if not k.empty else None
+        k_date = pd.to_datetime(k_last["date"]).date() if k_last is not None else None
+        k_recent = k_date is not None and (t - k_date).days <= KINE_RECENT_JOURS
+        k_indispo = k_recent and str(k_last.get("statut") or "") in ("Indisponible", "À réévaluer")
+        statut, retour, source = DISPONIBLE, None, ""
+        if e:
+            retour = e.get("retour_prevu")
+            statut = (DISPONIBLE if e["etat"] in ETATS_DISPONIBLES else
+                      AMENAGEE if e["etat"] in ETATS_PARTIELS else INDISPONIBLE)
+            source = f"Médecin ({e['etat']}, {e['date']:%d/%m})"
+            if k_indispo and k_date >= e["date"] and statut != INDISPONIBLE:
+                statut, source = INDISPONIBLE, f"Kiné ({k_last.get('statut')}, {k_date:%d/%m})"
+        elif k_indispo:
+            statut, source = INDISPONIBLE, f"Kiné ({k_last.get('statut')}, {k_date:%d/%m})"
+        rows.append({"Joueuse": j, "Statut": statut, "Retour prévu": retour, "Source": source})
+    return pd.DataFrame(rows, columns=["Joueuse", "Statut", "Retour prévu", "Source"])
+
+
+def projection_disponibilites(dispo: pd.DataFrame, debut: Optional[date] = None, semaines: int = 13,
+                              marge_jours: int = 14) -> pd.DataFrame:
+    """Effectif disponible semaine par semaine : une joueuse indisponible ou aménagée redevient
+    disponible à sa date de retour prévue + `marge_jours` ; sans date de retour, elle reste
+    dans son statut actuel sur toute la période (« retour non daté »)."""
+    t = debut or date.today()
+    rows = []
+    for w in range(semaines + 1):
+        d = t + timedelta(weeks=w)
+        c = {DISPONIBLE: 0, AMENAGEE: 0, INDISPONIBLE: 0}
+        for r in dispo.itertuples(index=False):
+            st_ = r.Statut
+            ret = r[2]
+            if st_ != DISPONIBLE and ret is not None and not pd.isna(ret) \
+                    and d >= pd.Timestamp(ret).date() + timedelta(days=marge_jours):
+                st_ = DISPONIBLE
+            c[st_] += 1
+        rows.append({"Semaine du": d, "Disponibles": c[DISPONIBLE], "Aménagées": c[AMENAGEE],
+                     "Indisponibles": c[INDISPONIBLE]})
+    return pd.DataFrame(rows)
+
+
 def consultations_pathologie(visites: pd.DataFrame, pathologie_id: int) -> pd.DataFrame:
     if visites is None or visites.empty or "pathologie_id" not in visites.columns:
         return pd.DataFrame()

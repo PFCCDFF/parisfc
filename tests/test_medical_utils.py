@@ -132,6 +132,32 @@ class TestDossier(unittest.TestCase):
         self.assertEqual(M.alertes_kine(k)["id"].tolist(), [2])
         self.assertEqual(M.axes_seance({"axes": "{Course,Mobilité}"}), ["Course", "Mobilité"])
 
+    def test_disponibilites(self):
+        k = pd.DataFrame([
+            {"id": 1, "joueuse": "B", "date": "2026-11-28", "statut": "Indisponible"},   # après le « Terrain » du 10/11
+            {"id": 2, "joueuse": "E", "date": "2026-12-01", "statut": "À réévaluer"},   # sans consultation
+            {"id": 3, "joueuse": "F", "date": "2026-10-01", "statut": "Indisponible"},  # trop ancienne
+        ])
+        d = M.disponibilites(visites(), k, ["A", "B", "C", "E", "F"], date(2026, 12, 3)).set_index("Joueuse")
+        self.assertEqual(d.loc["A", "Statut"], M.INDISPONIBLE)   # Réathlé
+        self.assertEqual(d.loc["B", "Statut"], M.INDISPONIBLE)   # kiné plus récent
+        self.assertTrue(d.loc["B", "Source"].startswith("Kiné"))
+        self.assertEqual(d.loc["C", "Statut"], M.DISPONIBLE)     # pas de conclusion
+        self.assertEqual(d.loc["E", "Statut"], M.INDISPONIBLE)
+        self.assertEqual(d.loc["F", "Statut"], M.DISPONIBLE)
+
+    def test_projection(self):
+        dispo = pd.DataFrame([
+            {"Joueuse": "A", "Statut": M.INDISPONIBLE, "Retour prévu": date(2026, 12, 10), "Source": ""},
+            {"Joueuse": "B", "Statut": M.AMENAGEE, "Retour prévu": None, "Source": ""},
+            {"Joueuse": "C", "Statut": M.DISPONIBLE, "Retour prévu": None, "Source": ""},
+        ])
+        p = M.projection_disponibilites(dispo, date(2026, 12, 3), semaines=4, marge_jours=14)
+        self.assertEqual(p["Disponibles"].tolist(), [1, 1, 1, 2, 2])  # A : 10/12 + 14 j = 24/12
+        self.assertEqual(p["Aménagées"].tolist(), [1] * 5)             # B : retour non daté
+        p0 = M.projection_disponibilites(dispo, date(2026, 12, 3), semaines=1, marge_jours=0)
+        self.assertEqual(p0["Disponibles"].tolist(), [1, 2])
+
 
 if __name__ == "__main__":
     unittest.main()
