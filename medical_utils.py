@@ -169,6 +169,67 @@ def rdv_a_venir(visites: pd.DataFrame, aujourd_hui: Optional[date] = None, detai
     return out[cols].reset_index(drop=True)
 
 
+# ── Kiné : axes de rééducation et alertes au médecin ─────────────────────────
+AXES_REEDUCATION = ["Renforcement musculaire", "Mobilité", "Proprioception", "Endurance fondamentale", "Pliométrie",
+                    "Course", "Réathlétisation / terrain", "Travail avec ballon", "Soins / récupération", "Prévention"]
+# Séances saisies avant les axes : axe déduit du « Type de séance » (kine_utils.TYPES_SEANCE)
+ACTION_VERS_AXE = {
+    "Renforcement musculaire": "Renforcement musculaire", "Travail de mobilité": "Mobilité",
+    "Proprioception / Stabilité": "Proprioception", "Travail cardio (vélo)": "Endurance fondamentale",
+    "Réathlétisation": "Réathlétisation / terrain", "Retour terrain": "Réathlétisation / terrain",
+    "Massage / Récupération": "Soins / récupération", "Récupération / Drainage": "Soins / récupération",
+    "Cryothérapie": "Soins / récupération", "Strapping / Tape": "Soins / récupération",
+    "Rééducation fonctionnelle": "Renforcement musculaire", "Travail préventif": "Prévention",
+}
+
+
+def axes_seance(r) -> list:
+    """Axes d'une séance : ceux cochés, sinon celui déduit du type de séance."""
+    a = r.get("axes") if hasattr(r, "get") else None
+    if isinstance(a, (list, tuple)) and a:
+        return [x for x in a if x]
+    if isinstance(a, str) and a.strip():
+        return [x.strip() for x in a.strip("{}").split(",") if x.strip()]
+    ax = ACTION_VERS_AXE.get(str(r.get("action") or ""))
+    return [ax] if ax else []
+
+
+def resume_axes(seances: pd.DataFrame, joueuse: Optional[str] = None, pathologie_id: Optional[int] = None,
+                depuis=None) -> pd.DataFrame:
+    """Grandes lignes de la rééducation : nombre de séances par axe et date de la dernière."""
+    cols = ["Axe", "Séances", "Dernière"]
+    if seances is None or seances.empty:
+        return pd.DataFrame(columns=cols)
+    s = seances
+    if joueuse is not None:
+        s = s[s["joueuse"] == joueuse]
+    if pathologie_id is not None:
+        s = s[pd.to_numeric(s.get("pathologie_id"), errors="coerce") == pathologie_id] if "pathologie_id" in s.columns \
+            else s.iloc[0:0]
+    if depuis is not None:
+        s = s[pd.to_datetime(s["date"]) >= pd.Timestamp(depuis)]
+    rows = {}
+    for _, r in s.iterrows():
+        d = pd.to_datetime(r["date"]).date()
+        for ax in axes_seance(r):
+            n, der = rows.get(ax, (0, d))
+            rows[ax] = (n + 1, max(der, d))
+    out = pd.DataFrame([{"Axe": a, "Séances": n, "Dernière": d} for a, (n, d) in rows.items()], columns=cols)
+    if not out.empty:
+        out["_o"] = out["Axe"].map(lambda a: AXES_REEDUCATION.index(a) if a in AXES_REEDUCATION else 99)
+        out = out.sort_values(["Séances", "_o"], ascending=[False, True]).drop(columns="_o").reset_index(drop=True)
+    return out
+
+
+def alertes_kine(seances: pd.DataFrame) -> pd.DataFrame:
+    """Demandes d'évaluation du kiné non encore traitées par le médecin, de la plus ancienne à
+    la plus récente."""
+    if seances is None or seances.empty or "alerte_medecin" not in seances.columns:
+        return pd.DataFrame()
+    a = seances[(seances["alerte_medecin"] == True) & (seances.get("alerte_traitee") != True)]  # noqa: E712
+    return a.sort_values(["date", "id"])
+
+
 TYPES_ANTECEDENT = ["Médical", "Chirurgical", "Traumatique"]
 PERTINENCES = ["Majeure", "Modérée", "Mineure"]
 

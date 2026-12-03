@@ -109,6 +109,29 @@ class TestDossier(unittest.TestCase):
         self.assertEqual(list(r.columns), ["Joueuse", "Date", "Heure"])  # pas de spécialiste pour le staff
         self.assertEqual(M.rdv_a_venir(v, date(2026, 12, 3), details=True)["Spécialiste"].tolist()[1], "Gynécologue")
 
+    def test_kine_axes_et_alertes(self):
+        k = pd.DataFrame([
+            {"id": 1, "joueuse": "A", "date": "2026-11-02", "action": "Travail de mobilité", "axes": None,
+             "pathologie_id": None, "alerte_medecin": False, "alerte_traitee": False},
+            {"id": 2, "joueuse": "A", "date": "2026-11-05", "action": "Renforcement musculaire",
+             "axes": ["Renforcement musculaire", "Pliométrie"], "pathologie_id": 10, "alerte_medecin": True,
+             "alerte_traitee": False},
+            {"id": 3, "joueuse": "A", "date": "2026-11-09", "action": "Réathlétisation",
+             "axes": ["Renforcement musculaire", "Course"], "pathologie_id": 10, "alerte_medecin": True,
+             "alerte_traitee": True},
+            {"id": 4, "joueuse": "B", "date": "2026-11-09", "action": "Repos général", "axes": None,
+             "pathologie_id": None, "alerte_medecin": False, "alerte_traitee": False},
+        ])
+        r = M.resume_axes(k, "A")
+        self.assertEqual(r.iloc[0]["Axe"], "Renforcement musculaire")
+        self.assertEqual(int(r.iloc[0]["Séances"]), 2)
+        self.assertIn("Mobilité", r["Axe"].tolist())  # déduit du type de séance
+        self.assertEqual(set(M.resume_axes(k, "A", pathologie_id=10)["Axe"]),
+                         {"Renforcement musculaire", "Pliométrie", "Course"})
+        self.assertTrue(M.resume_axes(k, "B").empty)
+        self.assertEqual(M.alertes_kine(k)["id"].tolist(), [2])
+        self.assertEqual(M.axes_seance({"axes": "{Course,Mobilité}"}), ["Course", "Mobilité"])
+
 
 if __name__ == "__main__":
     unittest.main()

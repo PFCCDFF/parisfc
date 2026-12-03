@@ -921,6 +921,19 @@ def enregistrer_seance_kine(champs: dict, saisi_par: str, seance_id: int = None)
     return ""
 
 
+def traiter_alerte_kine(seance_id: int) -> bool:
+    """Le médecin marque une alerte du kiné comme traitée."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return False
+    try:
+        _sb.table("seances_kine").update({"alerte_traitee": True}).eq("id", int(seance_id)).execute()
+        load_seances_kine.clear()
+        return True
+    except Exception:
+        return False
+
+
 def supprimer_seance_kine(seance_id: int) -> bool:
     _sb = get_supabase_client()
     if _sb is None:
@@ -973,9 +986,11 @@ def _kine_carte_html(r) -> str:
         + "</div>")
 
 
-def _kine_champs(prefix: str, defauts: dict, kines: list) -> dict:
-    """Champs de l'onglet « Saisie Séances » (mêmes listes déroulantes que le classeur)."""
+def _kine_champs(prefix: str, defauts: dict, kines: list, joueuse: str = None, pathos: pd.DataFrame = None) -> dict:
+    """Champs de l'onglet « Saisie Séances » (mêmes listes déroulantes que le classeur), plus
+    les axes de rééducation, la pathologie du dossier et l'alerte au médecin."""
     import kine_utils as KU
+    import medical_utils as MU
 
     def _idx(liste, v, defaut=0):
         return liste.index(v) if v in liste else defaut
@@ -989,10 +1004,35 @@ def _kine_champs(prefix: str, defauts: dict, kines: list) -> dict:
     disponibilite = c4.selectbox("Disponibilité lendemain", KU.DISPONIBILITES,
                                  index=_idx(KU.DISPONIBILITES, defauts.get("statut")), key=f"{prefix}_dispo")
     kine = c5.selectbox("Kiné", kines, index=_idx(kines, defauts.get("praticien")), key=f"{prefix}_kine")
+    _ax_def = [a for a in MU.axes_seance({"axes": defauts.get("axes")}) if a in MU.AXES_REEDUCATION] \
+        if defauts.get("axes") is not None and not (isinstance(defauts.get("axes"), float)) else []
+    axes = st.multiselect("Axes de rééducation travaillés", MU.AXES_REEDUCATION, default=_ax_def,
+                          key=f"{prefix}_axes")
+    _p = pathos[pathos["joueuse"] == joueuse] if pathos is not None and not pathos.empty and joueuse else pd.DataFrame()
+    _popts = {"— Aucune —": None}
+    if not _p.empty:
+        _p = _p.assign(_o=(_p["statut"] != "En cours").astype(int)).sort_values(["_o", "date_debut"],
+                                                                               ascending=[True, False])
+        _popts.update({MU.libelle_pathologie(r): int(r["id"]) for _, r in _p.iterrows()})
+    _pid = _med_val(defauts, "pathologie_id")
+    _pk = list(_popts)
+    pathologie = st.selectbox("Pathologie du dossier (facultatif)", _pk,
+                              index=next((i for i, k in enumerate(_pk) if _pid is not None and _popts[k] == int(_pid)), 0),
+                              key=f"{prefix}_patho")
     observations = st.text_area("Observations / notes kiné", value=defauts.get("resume") or "",
                                 height=150, key=f"{prefix}_obs")
-    return {"action": type_seance, "zone": zone, "type_blessure": type_blessure,
-            "statut": disponibilite, "praticien": kine, "resume": observations}
+    _al_def = defauts.get("alerte_medecin") == True  # noqa: E712 (NaN / numpy.bool_)
+    alerte = st.checkbox("🔔 Alerte médecin : demander une évaluation de la joueuse", value=_al_def,
+                         key=f"{prefix}_alerte")
+    question = st.text_input("Question posée au médecin", value=_med_val(defauts, "question_medecin") or "",
+                             key=f"{prefix}_question", disabled=not alerte)
+    out = {"action": type_seance, "zone": zone, "type_blessure": type_blessure,
+           "statut": disponibilite, "praticien": kine, "resume": observations,
+           "axes": axes or None, "pathologie_id": _popts[pathologie],
+           "alerte_medecin": bool(alerte), "question_medecin": (question.strip() or None) if alerte else None}
+    if alerte and not _al_def:
+        out["alerte_traitee"] = False  # nouvelle alerte (ou alerte relancée)
+    return out
 
 
 # ── Projection : effectif prévisionnel (table projection_effectif, projection_utils.py) ──
@@ -1814,6 +1854,24 @@ def render_etat_effectif(visites: pd.DataFrame, pathos: pd.DataFrame, roster: li
     st.markdown("".join(_h), unsafe_allow_html=True)
 
 
+def render_alertes_kine(kine: pd.DataFrame) -> None:
+    """Médecin : demandes d'évaluation cochées par le kiné, jusqu'à ce qu'elles soient traitées."""
+    import medical_utils as MU
+    a = MU.alertes_kine(kine)
+    if a.empty:
+        return
+    with st.container(border=True):
+        st.markdown(f"**🔔 {len(a)} alerte(s) du kiné : évaluation demandée**")
+        for _, r in a.iterrows():
+            c1, c2 = st.columns([6, 1])
+            c1.markdown(f"**{_esc(r['joueuse'])}** · {pd.to_datetime(r['date']):%d/%m/%Y} · "
+                        f"{_esc(r.get('praticien') or '')} · {_esc(r.get('zone') or '')}"
+                        + (f"<br><span style='color:#C8D8E8'>❓ {_esc(r['question_medecin'])}</span>"
+                           if _med_val(r, "question_medecin") else ""), unsafe_allow_html=True)
+            if c2.button("✔ Traitée", key=f"alerte_ok_{int(r['id'])}", width="stretch"):
+                st.rerun() if traiter_alerte_kine(int(r["id"])) else st.error("Mise à jour impossible.")
+
+
 def _render_rdv_examens(visites: pd.DataFrame, niveau: str) -> None:
     """RDV médicaux à venir (staff : joueuse, date, heure ; staff médical : + spécialiste, lieu)
     et, pour le staff médical, examens en attente de toutes les joueuses."""
@@ -1880,6 +1938,13 @@ def render_dossier_medical(niveau: str, user_profile: str, visites: pd.DataFrame
                                                     if _med_val(p, "date_fin") else ""))
             if _med_val(p, "commentaire"):
                 st.markdown(_esc(p["commentaire"]))
+            _kp = (kine[pd.to_numeric(kine["pathologie_id"], errors="coerce") == pid]
+                   if kine is not None and not kine.empty and "pathologie_id" in kine.columns else pd.DataFrame())
+            if not _kp.empty:
+                _ax = MU.resume_axes(_kp)
+                st.markdown(f"<div style='font-size:13.5px'>🦵 <b>{len(_kp)} séance(s) de kiné</b> · "
+                            + " · ".join(f"{_esc(a)} ({n})" for a, n in zip(_ax["Axe"], _ax["Séances"]))
+                            + "</div>", unsafe_allow_html=True)
             _cp = MU.consultations_pathologie(_vj, pid)
             if _cp.empty:
                 st.caption("Aucune consultation rattachée.")
@@ -1933,6 +1998,34 @@ def render_dossier_medical(niveau: str, user_profile: str, visites: pd.DataFrame
                 else:
                     st.success("Consultation enregistrée.")
                     st.rerun()
+
+    # ── Rééducation (kiné) ────────────────────────────────────────────────
+    st.markdown("#### Rééducation (kiné)")
+    _kj = kine[kine["joueuse"] == j] if kine is not None and not kine.empty else pd.DataFrame()
+    if _kj.empty:
+        st.caption("Aucune séance de kiné.")
+    else:
+        _per = st.segmented_control("Période", ["30 derniers jours", "90 derniers jours", "Tout"],
+                                    default="30 derniers jours", key="dos_kine_per") or "30 derniers jours"
+        _dep = {"30 derniers jours": date.today() - timedelta(days=30),
+                "90 derniers jours": date.today() - timedelta(days=90), "Tout": None}[_per]
+        _ax = MU.resume_axes(_kj, depuis=_dep)
+        _nk = len(_kj if _dep is None else _kj[pd.to_datetime(_kj["date"]) >= pd.Timestamp(_dep)])
+        if _ax.empty:
+            st.caption(f"{_nk} séance(s) sur la période, sans axe renseigné.")
+        else:
+            st.caption(f"{_nk} séance(s) sur la période · axes travaillés (cochés par le kiné, ou déduits du type "
+                       "de séance pour les séances plus anciennes)")
+            st.dataframe(_ax.assign(Dernière=pd.to_datetime(_ax["Dernière"]).dt.strftime("%d/%m/%Y")),
+                         hide_index=True, width="stretch")
+        _last = _kj.sort_values("date").iloc[-1]
+        st.markdown(f"<div style='font-size:13.5px'>Dernière séance : {pd.to_datetime(_last['date']):%d/%m/%Y} · "
+                    f"{_esc(_last.get('action') or '')} · lendemain : <b>{_esc(_last.get('statut') or '—')}</b></div>",
+                    unsafe_allow_html=True)
+        _al = MU.alertes_kine(_kj)
+        for _, r in _al.iterrows():
+            st.warning(f"🔔 Alerte du kiné du {pd.to_datetime(r['date']):%d/%m/%Y}"
+                       + (f" : {r['question_medecin']}" if _med_val(r, "question_medecin") else ""))
 
     # ── Examens ───────────────────────────────────────────────────────────
     st.markdown("#### Examens")
@@ -19226,6 +19319,8 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
             import medical_utils as _MU
             _med_niveau = _MU.niveau_acces((permissions.get(user_profile) or {}).get("permissions", []), role)
             _med_pathos = load_pathologies()
+            if _med_niveau == _MU.MEDECIN:
+                render_alertes_kine(_med_kine_df)
             if _med_niveau == _MU.STAFF:
                 _med_tab_etat, _med_tab_mesures = st.tabs(["🩺 État de l'effectif", "📏 Mesures"])
                 _med_tab_cal = _med_tab_dossier = _med_tab_bilan = None
@@ -19356,7 +19451,7 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                                     st.caption(f"Dernière séance : {_kp['date']:%d/%m/%Y} · {_kp.get('action') or ''} · "
                                                f"{_kp.get('zone') or ''} · lendemain : {_kp.get('statut') or '—'} "
                                                "(zone, blessure et kiné repris par défaut)")
-                                _k_champs = _kine_champs(f"med_add_kine_{_ma_joueuse}", _k_def, _kines)
+                                _k_champs = _kine_champs(f"med_add_kine_{_ma_joueuse}", _k_def, _kines, _ma_joueuse, _med_pathos)
                                 if st.button("➕ Ajouter la séance", type="primary", key="med_add_kine_btn"):
                                     _k_err = enregistrer_seance_kine({"date": _med_dialog_date, "joueuse": _ma_joueuse,
                                                                       **_k_champs}, user_profile)
@@ -19523,7 +19618,7 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                                 _k_choix = st.selectbox("Séance", list(_k_opts), key="med_kine_edit_pick")
                                 _k_id = _k_opts[_k_choix]
                                 _k_l = _k_jour[_k_jour["id"] == _k_id].iloc[0]
-                                _k_ed = _kine_champs(f"med_kine_ed_{_k_id}", _k_l.to_dict(), _kines_j)
+                                _k_ed = _kine_champs(f"med_kine_ed_{_k_id}", _k_l.to_dict(), _kines_j, _k_l["joueuse"], _med_pathos)
                                 _kb1, _kb2 = st.columns(2)
                                 if _kb1.button("💾 Enregistrer", type="primary", key=f"med_kine_save_{_k_id}", width="stretch"):
                                     _k_err = enregistrer_seance_kine({"date": _med_dialog_date, "joueuse": _k_l["joueuse"],
