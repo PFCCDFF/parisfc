@@ -36,7 +36,7 @@ Le fichier n'a pas d'autre structure que des bannières `# ===` — s'appuyer de
 - **Analyse GPS** — parsing export capteur GF1, agrégation de charge hebdomadaire, ACWR, résumés GPS par match.
 - **Rapports tactiques/vidéo** — parsing des exports Sportscode (fichiers `PFC_VS_...`) en rapports individuels et collectifs (`compute_tactical_stats`, `compute_collective_report`, `build_collective_report_html`, `build_tactical_report_html`), heatmaps de terrain.
 - **Évaluations** — exports Microsoft Forms post-match via `load_evaluations`/`render_evaluation_page`.
-- **Auth & permissions** (`load_permissions`, `check_permission`, `get_user_role`) — voir piège #9.
+- **Auth & permissions** (`load_permissions`, `check_permission`, `get_user_role`, profils dans l'app) — voir piège #9.
 - **`script_streamlit()`** — sidebar (logo, profil, saison, déconnexion) et routage. Navigation par l'**accueil circulaire** (`_render_accueil`, liste `RUBRIQUES_ACCUEIL` : petits boutons disposés en cercle autour du logo, description en bulle au survol ; grille 3 colonnes sous 700 px de large) : rubrique ouverte dans `st.session_state["pfc_rubrique"]` (None = accueil), bouton « ← Accueil » en haut de chaque rubrique. Matchs / Entraînement / Monitoring / Objectifs / Bilan = l'ancienne page Performance, `render_performance_page(..., rubrique=...)` n'exécute que le bloc de la rubrique choisie. Tuiles visibles par tous ; celles réservées à un autre rôle sont grisées, non cliquables.
 - **`main()`** — point d'entrée : config page + CSS, login, sync, `collect_data()`, puis `script_streamlit()`.
 
@@ -112,9 +112,9 @@ PostgREST (Supabase) plafonne les réponses à 1000 lignes par défaut. `backfil
 
 `MPL_LOCK` (RLock global, tête de fichier) sérialise tout accès à `pyplot`. Deux sessions Streamlit concurrentes appelant `plt.subplots()`/`plt.close()` en parallèle sans ce lock ont causé des crashs SIGSEGV/ABRT ("malloc(): unsorted double linked list corrupted"). Toute nouvelle fonction de rendu graphique doit passer par le décorateur `@_mpl_safe` ou acquérir `MPL_LOCK` explicitement.
 
-### 9. Permissions par fichier Excel, pas en base
+### 9. Profils d'accès gérés dans l'app (table `profils_acces`)
 
-Pas de vrai système d'auth : un fichier `Classeurs permissions streamlit.xlsx` synchronisé depuis Drive mappe `{profil: {password, permissions[], player, role}}`. Le formulaire de login compare le mot de passe en clair à cette feuille. Trois rôles : `ROLE_ADMIN` / `ROLE_STAFF` / `ROLE_JOUEUSE` (ce dernier scopé à une seule joueuse via le champ `player`), ce qui détermine les onglets visibles dans `script_streamlit()`. Le profil "Staff Pro" a un onglet dédié forcé comme page d'accueil à la connexion.
+Les profils sont gérés dans Gestion → 🔐 Profils & permissions (`render_profils_acces`, `acces_utils.py`, `sql/2026-12-03_profils_acces.sql`) : `{profil, mdp_hash, role, permissions[], joueuse, actif, doit_changer_mdp}`. Mots de passe hachés (PBKDF2-SHA256, sel aléatoire) : un admin ne peut que les réinitialiser (mot de passe généré, affiché une fois, à changer à la connexion suivante) ; chacun change le sien dans la barre latérale (`formulaire_changer_mdp`). `load_permissions()` renvoie la même structure qu'avant (`{profil: {"password_hash", "permissions", "player", "role"}}`) ; la connexion vérifie le hachage. Transition : tant que la table est vide, l'ancien fichier Excel du Drive `Classeurs permissions streamlit.xlsx` (mots de passe en clair) est lu par `load_permissions_excel` ; le bouton « Reprendre les profils du Drive » les recopie (mots de passe hachés, toujours valables), après quoi le fichier n'est plus utilisé. Trois rôles : `ROLE_ADMIN` / `ROLE_STAFF` / `ROLE_JOUEUSE` (ce dernier scopé à une seule joueuse via `joueuse`) ; droits complémentaires `all` (= Admin), `update_data`, `medical`, `kine` (`acces_utils.DROITS`). Le profil « Staff Pro » est reconnu par son nom. Un profil désactivé ou supprimé est déconnecté au rerun suivant ; le dernier admin actif ne peut être ni rétrogradé, ni désactivé, ni supprimé.
 
 ## Tests
 

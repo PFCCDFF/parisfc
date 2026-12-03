@@ -4602,8 +4602,230 @@ def get_user_role(user_profile: str, permissions: dict) -> str:
     return permissions.get(user_profile, {}).get("role", ROLE_STAFF)
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
+def load_profils_app():
+    """Profils d'accès gérés dans l'app (table profils_acces, acces_utils.py) : liste de lignes,
+    None si Supabase n'est pas configuré ou si la table n'existe pas encore."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return None
+    try:
+        return _sb.table("profils_acces").select("*").order("profil").execute().data or []
+    except Exception:
+        return None
+
+
+def source_permissions() -> str:
+    """« app » dès que des profils existent dans l'app, sinon « drive » (fichier Excel)."""
+    return "app" if load_profils_app() else "drive"
+
+
 def load_permissions():
+    """Profils d'accès : ceux de l'app (table profils_acces) dès qu'ils existent ; sinon, en
+    transition, le fichier Excel du Drive (load_permissions_excel)."""
+    lignes = load_profils_app()
+    if lignes:
+        import acces_utils as AU
+        perms = AU.permissions_depuis_lignes(lignes)
+        for d in perms.values():
+            if d.get("player"):
+                d["player"] = nettoyer_nom_joueuse(str(d["player"]))
+        return perms
+    return load_permissions_excel()
+
+
+def enregistrer_profil(champs: dict, profil_id: int = None) -> str:
+    """Crée (ou met à jour) un profil d'accès. "" si ok, sinon le message d'erreur."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return "Base de données indisponible."
+    ligne = dict(champs)
+    ligne["updated_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+    try:
+        if profil_id:
+            _sb.table("profils_acces").update(ligne).eq("id", profil_id).execute()
+        else:
+            _sb.table("profils_acces").insert(ligne).execute()
+        return ""
+    except Exception as e:
+        return ("Ce nom de profil existe déjà." if "duplicate" in str(e).lower() or "23505" in str(e) else str(e))
+    finally:
+        load_profils_app.clear()
+
+
+def formulaire_changer_mdp(profil: str, demander_actuel: bool = True, cle: str = "mdp") -> None:
+    """Changement de son propre mot de passe (profils gérés dans l'app)."""
+    import acces_utils as AU
+    lp = _profil_ligne(profil)
+    if lp is None:
+        st.caption("Profil introuvable dans l'app.")
+        return
+    with st.form(f"{cle}_form", clear_on_submit=True):
+        _act = st.text_input("Mot de passe actuel", type="password") if demander_actuel else None
+        _n1 = st.text_input(f"Nouveau mot de passe ({AU.MDP_MIN} caractères minimum)", type="password")
+        _n2 = st.text_input("Confirmer le nouveau mot de passe", type="password")
+        if st.form_submit_button("Enregistrer"):
+            if demander_actuel and not AU.verifier(_act or "", lp["mdp_hash"]):
+                st.error("Mot de passe actuel incorrect.")
+                return
+            err = AU.erreur_mot_de_passe(_n1, _n2)
+            if not err and AU.verifier(_n1, lp["mdp_hash"]):
+                err = "Le nouveau mot de passe doit être différent de l'actuel."
+            err = err or enregistrer_profil({"mdp_hash": AU.hacher(_n1), "doit_changer_mdp": False}, lp["id"])
+            if err:
+                st.error(err)
+            else:
+                st.session_state["_mdp_a_changer"] = False
+                st.success("Mot de passe modifié.")
+                st.rerun()
+
+
+def render_profils_acces(user_profile: str) -> None:
+    """Gestion → 🔐 Profils & permissions : profils d'accès gérés dans l'app (table
+    profils_acces) — reprise unique du fichier Drive, création, modification, désactivation,
+    réinitialisation du mot de passe, suppression."""
+    import acces_utils as AU
+    st.subheader("Profils & permissions")
+    lignes = load_profils_app()
+    if lignes is None:
+        st.error("La table `profils_acces` n'existe pas encore : lancer `sql/2026-12-03_profils_acces.sql` "
+                 "dans le SQL Editor de Supabase. En attendant, les accès viennent du fichier "
+                 f"`{PERMISSIONS_FILENAME}` du Drive.")
+        return
+    _nouveau = st.session_state.pop("_profil_mdp_a_transmettre", None)
+    if _nouveau:
+        st.success(f"Mot de passe de **{_nouveau[0]}** à lui transmettre (il ne sera plus affiché ensuite ; "
+                   "il devra le changer à sa première connexion) :")
+        st.code(_nouveau[1], language=None)
+
+    if not lignes:
+        _excel = load_permissions_excel()
+        st.info(f"Les accès viennent encore du fichier `{PERMISSIONS_FILENAME}` du Drive "
+                f"({len(_excel)} profil(s)). Reprendre ces profils dans l'app : leurs mots de passe actuels restent "
+                "valables (enregistrés chiffrés), puis le fichier du Drive n'est plus utilisé.")
+        if _excel and st.button(f"📥 Reprendre les {len(_excel)} profils du Drive dans l'app", type="primary",
+                                key="profils_reprise"):
+            _rows = AU.lignes_depuis_excel(_excel, str(user_profile))
+            if not any(r["role"] == "Admin" for r in _rows):
+                st.error("Le fichier ne contient aucun profil administrateur : reprise annulée.")
+                return
+            _sb = get_supabase_client()
+            try:
+                _sb.table("profils_acces").insert(_rows).execute()
+                load_profils_app.clear()
+                st.success(f"{len(_rows)} profil(s) repris. Les accès sont désormais gérés ici.")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Reprise impossible : {e}")
+        return
+
+    st.caption("Accès gérés dans l'app (le fichier du Drive n'est plus utilisé). Mots de passe enregistrés chiffrés : "
+               "personne, même un administrateur, ne peut les relire ; on peut seulement les réinitialiser.")
+    _tab = pd.DataFrame([{
+        "Profil": r["profil"], "Rôle": r.get("role"),
+        "Droits": ", ".join(x for x in (r.get("permissions") or []) if x != "all") or "—",
+        "Joueuse": r.get("joueuse") or "—", "Actif": bool(r.get("actif", True)),
+        "Dernière connexion": (pd.to_datetime(r["derniere_connexion"]).tz_convert("Europe/Paris").strftime("%d/%m/%Y %H:%M")
+                               if r.get("derniere_connexion") else "—"),
+    } for r in lignes])
+    st.dataframe(_tab, hide_index=True, width="stretch")
+
+    _roster = liste_effectif()
+    _lib_droit = lambda d: f"{d} — {AU.DROITS[d]}" if d in AU.DROITS else d
+
+    def _champs(prefix, r=None):
+        c1, c2 = st.columns(2)
+        _role = c1.selectbox("Rôle", AU.ROLES, index=AU.ROLES.index(r["role"]) if r and r.get("role") in AU.ROLES else 1,
+                             key=f"{prefix}_role", help="Admin : tout l'accès, y compris Gestion. Joueuse : seulement sa fiche.")
+        _jou = None
+        if _role == "Joueuse":
+            _opts = sorted(set(_roster) | ({r["joueuse"]} if r and r.get("joueuse") else set()))
+            _jou = c2.selectbox("Joueuse associée", _opts,
+                                index=_opts.index(r["joueuse"]) if r and r.get("joueuse") in _opts else 0,
+                                key=f"{prefix}_jou")
+        _act = [x for x in (r.get("permissions") or []) if x != "all"] if r else []
+        _opts_d = list(AU.DROITS) + [x for x in _act if x not in AU.DROITS]
+        _droits = st.multiselect("Droits complémentaires", _opts_d, default=_act, format_func=_lib_droit,
+                                 key=f"{prefix}_droits", disabled=_role == "Joueuse")
+        return _role, AU.normaliser_droits(_role, [] if _role == "Joueuse" else _droits), _jou
+
+    # ── Ajouter ──────────────────────────────────────────────────────────
+    with st.expander("➕ Ajouter un profil"):
+        _nom = st.text_input("Nom du profil (identifiant de connexion)", key="profil_new_nom")
+        _role, _droits, _jou = _champs("profil_new")
+        if st.button("Créer le profil", type="primary", key="profil_new_ok"):
+            _nom = " ".join((_nom or "").split())
+            if not _nom:
+                st.error("Indique le nom du profil.")
+            elif any(r["profil"].lower() == _nom.lower() for r in lignes):
+                st.error("Ce nom de profil existe déjà.")
+            else:
+                _mdp = AU.generer_mot_de_passe()
+                err = enregistrer_profil({"profil": _nom, "mdp_hash": AU.hacher(_mdp), "role": _role,
+                                          "permissions": _droits, "joueuse": _jou, "actif": True,
+                                          "doit_changer_mdp": True, "maj_par": str(user_profile)})
+                if err:
+                    st.error(err)
+                else:
+                    st.session_state["_profil_mdp_a_transmettre"] = (_nom, _mdp)
+                    st.rerun()
+
+    # ── Modifier ─────────────────────────────────────────────────────────
+    with st.expander("✏️ Modifier un profil"):
+        _choix = st.selectbox("Profil", [r["profil"] for r in lignes], key="profil_ed_sel")
+        r = next(x for x in lignes if x["profil"] == _choix)
+        rid = int(r["id"])
+        _dernier = AU.derniers_admins(lignes, r["profil"])
+        _role, _droits, _jou = _champs(f"profil_ed_{rid}", r)
+        _actif = st.checkbox("Profil actif (décocher pour bloquer la connexion sans supprimer le profil)",
+                             value=bool(r.get("actif", True)), key=f"profil_ed_{rid}_actif")
+        b1, b2, b3 = st.columns(3)
+        if b1.button("💾 Enregistrer", type="primary", key=f"profil_ed_{rid}_ok", width="stretch"):
+            if _dernier and (_role != "Admin" or not _actif):
+                st.error("C'est le dernier administrateur actif : il doit rester Admin et actif.")
+            else:
+                err = enregistrer_profil({"role": _role, "permissions": _droits, "joueuse": _jou, "actif": _actif,
+                                          "maj_par": str(user_profile)}, rid)
+                st.error(err) if err else st.rerun()
+        if b2.button("🔑 Réinitialiser le mot de passe", key=f"profil_ed_{rid}_mdp", width="stretch"):
+            _mdp = AU.generer_mot_de_passe()
+            err = enregistrer_profil({"mdp_hash": AU.hacher(_mdp), "doit_changer_mdp": True,
+                                      "maj_par": str(user_profile)}, rid)
+            if err:
+                st.error(err)
+            else:
+                st.session_state["_profil_mdp_a_transmettre"] = (r["profil"], _mdp)
+                st.rerun()
+        _conf = st.checkbox(f"Confirmer la suppression définitive de « {r['profil']} »", key=f"profil_ed_{rid}_conf")
+        if b3.button("🗑️ Supprimer", key=f"profil_ed_{rid}_del", width="stretch", disabled=not _conf):
+            if _dernier:
+                st.error("Impossible de supprimer le dernier administrateur actif.")
+            elif r["profil"] == user_profile:
+                st.error("Tu ne peux pas supprimer ton propre profil.")
+            else:
+                st.rerun() if supprimer_profil(rid) else st.error("Suppression impossible.")
+
+
+def supprimer_profil(profil_id: int) -> bool:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return False
+    try:
+        _sb.table("profils_acces").delete().eq("id", profil_id).execute()
+        load_profils_app.clear()
+        return True
+    except Exception:
+        return False
+
+
+def _profil_ligne(profil: str):
+    return next((r for r in (load_profils_app() or []) if r.get("profil") == profil), None)
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_permissions_excel():
+    """Ancien fichier « Classeurs permissions streamlit.xlsx » du Drive (mots de passe en clair) :
+    lu seulement tant qu'aucun profil n'existe dans l'app."""
     try:
         permissions_path = download_permissions_file()
         if not permissions_path or not os.path.exists(permissions_path):
@@ -18242,6 +18464,10 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
     # Rendre la saison accessible globalement dans tous les onglets
     st.session_state["selected_saison"] = selected_saison
 
+    if source_permissions() == "app":
+        with _sb.expander("🔑 Changer mon mot de passe"):
+            formulaire_changer_mdp(user_profile, demander_actuel=True, cle="mdp_sb")
+
     if _sb.button("🔒 Déconnexion"):
         st.session_state.authenticated = False
         st.session_state.user_profile = None
@@ -18388,20 +18614,7 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
 
             # ── Profils & permissions ─────────────────────────────────────
             with tab_perms:
-                st.subheader("Profils & permissions")
-                if permissions:
-                    rows = []
-                    for profile, data in permissions.items():
-                        rows.append({
-                            "Profil": profile,
-                            "Permissions": ", ".join(data.get("permissions", [])),
-                            "Joueuse associée": data.get("player") or "—",
-                        })
-                    perms_df = pd.DataFrame(rows)
-                    st.caption(f"{len(perms_df)} profil(s) chargé(s) depuis `{PERMISSIONS_FILENAME}`")
-                    st.dataframe(perms_df, width="stretch")
-                else:
-                    st.info("Aucune permission chargée.")
+                render_profils_acces(user_profile)
 
             # ── Administration ────────────────────────────────────────────
             with tab_admin:
@@ -20127,7 +20340,7 @@ def main():
 
     permissions = load_permissions()
     if not permissions:
-        st.error("Impossible de charger les permissions. Vérifie le fichier de permissions sur Drive.")
+        st.error("Impossible de charger les profils d'accès (ni dans l'app, ni dans le fichier du Drive).")
         st.stop()
 
     if "authenticated" not in st.session_state:
@@ -20141,14 +20354,37 @@ def main():
             password = st.text_input("Mot de passe", type="password")
             submitted = st.form_submit_button("Valider")
             if submitted:
-                _pwd_attendu = permissions.get(username, {}).get("password", "") if username else ""
-                if _pwd_attendu and _pwd_attendu.lower() != "nan" and password \
-                        and hmac.compare_digest(password.encode("utf-8"), _pwd_attendu.encode("utf-8")):
+                username = (username or "").strip()
+                _p = permissions.get(username, {}) if username else {}
+                if _p.get("password_hash"):  # profils gérés dans l'app : mot de passe haché
+                    import acces_utils as _AU
+                    _ok = _AU.verifier(password or "", _p["password_hash"])
+                else:  # transition : fichier Excel du Drive
+                    _pwd_attendu = _p.get("password", "")
+                    _ok = bool(_pwd_attendu and _pwd_attendu.lower() != "nan" and password
+                               and hmac.compare_digest(password.encode("utf-8"), _pwd_attendu.encode("utf-8")))
+                if _ok:
                     st.session_state.authenticated = True
                     st.session_state.user_profile = username
+                    st.session_state["_mdp_a_changer"] = bool(_p.get("doit_changer_mdp"))
+                    _lp = _profil_ligne(username) if _p.get("password_hash") else None
+                    if _lp:
+                        enregistrer_profil({"derniere_connexion": pd.Timestamp.now(tz="UTC").isoformat()}, _lp["id"])
                     st.rerun()
                 else:
                     st.error("Nom d'utilisateur ou mot de passe incorrect")
+        st.stop()
+
+    # Profil désactivé ou supprimé pendant la session : retour à la connexion
+    if st.session_state.user_profile not in permissions:
+        st.session_state.authenticated = False
+        st.session_state.user_profile = None
+        st.rerun()
+
+    # Mot de passe réinitialisé par un admin : à changer avant d'accéder à l'app
+    if st.session_state.get("_mdp_a_changer"):
+        st.warning("Ton mot de passe a été réinitialisé : choisis-en un nouveau pour continuer.")
+        formulaire_changer_mdp(st.session_state.user_profile, demander_actuel=False, cle="mdp_force")
         st.stop()
 
     # ── Sync Drive ────────────────────────────────────────────────────────
