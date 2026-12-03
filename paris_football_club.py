@@ -1757,17 +1757,21 @@ def _mesures_invalidate():
     load_mesures_corporelles.clear()
 
 
-def insert_mesure_corporelle(joueuse: str, date_iso: str, poids_kg, masse_grasse_pct) -> bool:
+def insert_mesure_corporelle(joueuse: str, date_iso: str, poids_kg, masse_grasse_pct,
+                             taille_cm=None, somme_plis_mm=None) -> bool:
     _sb = get_supabase_client()
     if _sb is None:
         return False
     try:
-        _sb.table("mesures_corporelles").insert({
-            "joueuse": joueuse,
-            "date": date_iso,
-            "poids_kg": poids_kg,
-            "masse_grasse_pct": masse_grasse_pct,
-        }).execute()
+        _ligne = {"joueuse": joueuse, "date": date_iso, "poids_kg": poids_kg,
+                  "masse_grasse_pct": masse_grasse_pct}
+        # Colonnes ajoutées le 03/12/2026 (sql/2026-12-03_mesures_taille_plis.sql) : envoyées
+        # seulement si renseignées.
+        if taille_cm is not None:
+            _ligne["taille_cm"] = taille_cm
+        if somme_plis_mm is not None:
+            _ligne["somme_plis_mm"] = somme_plis_mm
+        _sb.table("mesures_corporelles").insert(_ligne).execute()
         _mesures_invalidate()
         return True
     except Exception:
@@ -18916,15 +18920,19 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                     _med_mes_hist = mesures_for_player(_med_df_mesures, _med_mes_player)
 
                     st.markdown("#### Ajouter une mesure")
-                    _mm1, _mm2, _mm3 = st.columns(3)
+                    _mm1, _mm2, _mm3, _mm4, _mm5 = st.columns(5)
                     _mm_date = _mm1.date_input("Date", value=date.today(), format="DD/MM/YYYY", key="med_mes_date")
-                    _mm_poids = _mm2.number_input("Poids (kg)", min_value=0.0, value=None, step=0.1, key="med_mes_poids")
-                    _mm_grasse = _mm3.number_input("% Masse grasse", min_value=0.0, value=None, step=0.1, key="med_mes_grasse")
+                    _mm_taille = _mm2.number_input("Taille (cm)", min_value=0.0, value=None, step=0.5, key="med_mes_taille")
+                    _mm_poids = _mm3.number_input("Poids (kg)", min_value=0.0, value=None, step=0.1, key="med_mes_poids")
+                    _mm_plis = _mm4.number_input("Somme des plis (mm)", min_value=0.0, value=None, step=0.5,
+                                                 key="med_mes_plis")
+                    _mm_grasse = _mm5.number_input("% Masse grasse", min_value=0.0, value=None, step=0.1, key="med_mes_grasse")
                     if st.button("➕ Ajouter", type="primary", key="med_mes_add_btn"):
-                        if _mm_poids is None and _mm_grasse is None:
-                            st.warning("Renseigne au moins le poids ou le % de masse grasse.")
+                        if all(v is None for v in (_mm_taille, _mm_poids, _mm_plis, _mm_grasse)):
+                            st.warning("Renseigne au moins une mesure.")
                         else:
-                            if insert_mesure_corporelle(_med_mes_player, _mm_date.isoformat(), _mm_poids, _mm_grasse):
+                            if insert_mesure_corporelle(_med_mes_player, _mm_date.isoformat(), _mm_poids, _mm_grasse,
+                                                        taille_cm=_mm_taille, somme_plis_mm=_mm_plis):
                                 st.success(f"Mesure ajoutée pour {_med_mes_player}.")
                                 st.rerun()
                             else:
@@ -18935,8 +18943,11 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                         st.info("Aucune mesure enregistrée pour cette joueuse.")
                     else:
                         st.markdown("#### Historique")
-                        _mes_display = _med_mes_hist[["date", "poids_kg", "masse_grasse_pct"]].rename(
-                            columns={"date": "Date", "poids_kg": "Poids (kg)", "masse_grasse_pct": "% Masse grasse"}
+                        _mes_cols = ["date"] + [c for c in ("taille_cm", "poids_kg", "somme_plis_mm", "masse_grasse_pct")
+                                                if c in _med_mes_hist.columns]
+                        _mes_display = _med_mes_hist[_mes_cols].rename(
+                            columns={"date": "Date", "taille_cm": "Taille (cm)", "poids_kg": "Poids (kg)",
+                                     "somme_plis_mm": "Somme des plis (mm)", "masse_grasse_pct": "% Masse grasse"}
                         )
                         st.dataframe(_mes_display, width="stretch", hide_index=True)
 
@@ -18961,9 +18972,19 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                         _mes_id = _mes_options[_mes_choix]
                         _mes_ligne = _med_mes_hist[_med_mes_hist["id"] == _mes_id].iloc[0]
 
-                        _me1, _me2, _me3 = st.columns(3)
+                        _me1, _me4, _me2, _me5, _me3 = st.columns(5)
                         _me_date = _me1.date_input("Date", value=_mes_ligne["date"].date(),
                                                     format="DD/MM/YYYY", key=f"med_mes_ed_date_{_mes_id}")
+
+                        def _mes_val(col):
+                            v = _mes_ligne.get(col) if col in _mes_ligne.index else None
+                            return float(v) if v is not None and pd.notna(v) else None
+
+                        _me_taille = _me4.number_input("Taille (cm)", min_value=0.0, value=_mes_val("taille_cm"),
+                                                       step=0.5, key=f"med_mes_ed_taille_{_mes_id}")
+                        _me_plis = _me5.number_input("Somme des plis (mm)", min_value=0.0,
+                                                     value=_mes_val("somme_plis_mm"), step=0.5,
+                                                     key=f"med_mes_ed_plis_{_mes_id}")
                         _me_poids = _me2.number_input(
                             "Poids (kg)", min_value=0.0,
                             value=float(_mes_ligne["poids_kg"]) if pd.notna(_mes_ligne["poids_kg"]) else None,
@@ -18978,7 +18999,8 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                         _meb1, _meb2 = st.columns(2)
                         if _meb1.button("💾 Enregistrer", type="primary", key=f"med_mes_ed_save_{_mes_id}", width="stretch"):
                             if update_mesure_corporelle(_mes_id, date=_me_date.isoformat(),
-                                                         poids_kg=_me_poids, masse_grasse_pct=_me_grasse):
+                                                         poids_kg=_me_poids, masse_grasse_pct=_me_grasse,
+                                                         taille_cm=_me_taille, somme_plis_mm=_me_plis):
                                 st.success("Mesure mise à jour.")
                                 st.rerun()
                             else:
