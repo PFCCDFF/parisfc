@@ -12694,6 +12694,329 @@ table {{ width: 100%; border-collapse: collapse; }}
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# MATCHS → PERFORMANCE INDIVIDUELLE — fenêtre « 🧤 Gardiennes » (gardiennes_utils.py)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def liste_gardiennes() -> list:
+    """Gardiennes de l'Effectif (poste 1 « Gardienne de But » dans les fiches)."""
+    import gardiennes_utils as GU
+    out = []
+    for n in liste_effectif():
+        try:
+            if GU.est_gardienne(get_player_demographics(n).get("poste1")):
+                out.append(n)
+        except Exception:
+            continue
+    return out
+
+
+def _gk_matchs_bepro(saison_sel: str) -> list:
+    """Matchs Bepro de la saison : [{"label", "date", "categorie", "df"}], du plus ancien au plus récent."""
+    from bepro_utils import bepro_categorie
+    try:
+        bepro = _load_bepro_cached(_bepro_folder_signature())
+    except Exception as e:
+        _warn(f"Gardiennes : exports Bepro illisibles → {e}")
+        return []
+    d0, d1 = _saison_date_range(saison_sel)
+    out = []
+    for v in (bepro or {}).values():
+        info = v["info"]
+        dt = info.get("date")
+        if dt is None or (d0 is not None and not (d0 <= pd.Timestamp(dt) <= d1)):
+            continue
+        dom, ext = str(info.get("home", "")), str(info.get("away", ""))
+        pfc_dom = "paris" in dom.lower()
+        adv = re.sub(r"\s*(U\d{2})?\s*F[ée]minines?\s*$", "", ext if pfc_dom else dom, flags=re.IGNORECASE).strip()
+        cat = bepro_categorie(info)
+        out.append({"label": f"{pd.Timestamp(dt):%d/%m} · {'vs' if pfc_dom else '@'} {adv}" + (f" ({cat})" if cat else ""),
+                    "date": pd.Timestamp(dt), "adversaire": adv, "categorie": cat, "df": v["df"]})
+    return sorted(out, key=lambda m: m["date"])
+
+
+def _gk_stats(gk: str, matchs: list) -> list:
+    """stats_match de la gardienne `gk` (nom Effectif) sur chaque match où elle a joué."""
+    import gardiennes_utils as GU
+    from bepro_utils import bepro_minutes, match_player_name
+    out = []
+    for m in matchs:
+        nm = match_player_name(gk, m["df"]["player"].dropna().unique().tolist())
+        if not nm:
+            continue
+        mins = bepro_minutes(m["df"], nm)
+        if mins <= 0:
+            continue
+        s = GU.stats_match(m["df"], nm, mins)
+        s.update({"label": m["label"], "date": m["date"]})
+        out.append(s)
+    return out
+
+
+def _gk_svg_terrain(points: list, couleurs: dict, zoom: bool = True, fleches: bool = False) -> str:
+    """Terrain SVG à l'échelle (mètres). zoom : les 36 premiers mètres, but défendu en bas,
+    gauche de la gardienne à gauche ; sinon terrain entier, but défendu à gauche. Points
+    {x, y, type} (repère des rapports : x 0-100 = 105 m, y 0-68 m, y = 0 couloir gauche)
+    colorés par type ; fleches = passes (x, y → to_x, to_y), réussies / manquées."""
+    k = 6.0 if zoom else 5.6                     # px par mètre
+    prof = 36.0 if zoom else 105.0               # mètres affichés depuis le but
+    W, H = (68 * k, prof * k) if zoom else (prof * k, 68 * k)
+
+    def P(xm, ym):  # (mètres depuis la ligne de but, mètres depuis le couloir gauche) → px
+        return (round(ym * k, 1), round(H - xm * k, 1)) if zoom else (round(xm * k, 1), round(ym * k, 1))
+
+    def rect(x0, y0, x1, y1, attrs):
+        (ax, ay), (bx, by) = P(x0, y0), P(x1, y1)
+        return (f"<rect x='{min(ax, bx)}' y='{min(ay, by)}' width='{abs(bx - ax)}' height='{abs(by - ay)}' {attrs}/>")
+
+    ligne = "stroke='#E8F0F8' stroke-opacity='0.6' stroke-width='1.4' fill='none'"
+    p = [f"<svg viewBox='0 0 {W} {H}' style='width:100%;max-width:{int(W) + 60}px;background:#1B5E3A;border-radius:8px;'>"]
+    for d in range(0, int(prof), 12):
+        p.append(rect(d, 0, min(d + 6, prof), 68, "fill='#1F6A42'"))
+    p.append(rect(0, 0, prof, 68, ligne))
+    p.append(rect(0, 13.84, 16.5, 54.16, ligne))
+    p.append(rect(0, 24.84, 5.5, 43.16, ligne))
+    cx, cy = P(11, 34)
+    p.append(f"<circle cx='{cx}' cy='{cy}' r='2' fill='#E8F0F8' fill-opacity='0.7'/>")
+    p.append(rect(-0.6, 30.34, 0.6, 37.66, "fill='#FFFFFF'"))
+    if not zoom:
+        (mx, _), (_, _) = P(52.5, 0), P(52.5, 68)
+        p.append(f"<line x1='{mx}' y1='0' x2='{mx}' y2='{H}' {ligne}/>")
+        cx, cy = P(52.5, 34)
+        p.append(f"<circle cx='{cx}' cy='{cy}' r='{9.15 * k}' {ligne}/>")
+        p.append(rect(105 - 16.5, 13.84, 105, 54.16, ligne))
+        for t in (35, 70):
+            tx, _ = P(t, 0)
+            p.append(f"<line x1='{tx}' y1='0' x2='{tx}' y2='{H}' stroke='#FFFFFF' stroke-opacity='0.3' stroke-dasharray='5 5'/>")
+        p.append("<defs><marker id='gkfl' viewBox='0 0 10 10' refX='9' refY='5' markerWidth='5' markerHeight='5' "
+                 "orient='auto-start-reverse'><path d='M0 0 L10 5 L0 10 z' fill='context-stroke'/></marker></defs>")
+    for pt in points:
+        try:
+            xm, ym = float(pt["x"]) * 1.05, float(pt["y"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if xm != xm or ym != ym:
+            continue
+        if fleches:
+            try:
+                x2, y2 = P(float(pt["to_x"]) * 1.05, float(pt["to_y"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+            x1, y1 = P(xm, ym)
+            c = couleurs.get(pt.get("ok"), "#FFFFFF")
+            p.append(f"<line x1='{x1}' y1='{y1}' x2='{x2}' y2='{y2}' stroke='{c}' "
+                     f"stroke-width='1.6' stroke-opacity='0.85' marker-end='url(#gkfl)'/>")
+        elif xm <= prof:
+            c = couleurs.get(pt.get("type"), "#FFFFFF")
+            x1, y1 = P(xm, ym)
+            p.append(f"<circle cx='{x1}' cy='{y1}' r='6' fill='{c}' stroke='#0B1F3F' stroke-width='1.2'>"
+                     f"<title>{pt.get('type', '')}</title></circle>")
+    p.append("</svg>")
+    if fleches:
+        leg = ("<span style='margin-right:14px;color:#2ECC71;'>━ réussie</span>"
+               "<span style='color:#E74C3C;'>━ manquée</span>")
+    else:
+        leg = "".join(f"<span style='margin-right:14px;'><span style='display:inline-block;width:10px;height:10px;"
+                      f"border-radius:50%;background:{c};margin-right:5px;'></span>{lib}</span>"
+                      for lib, c in couleurs.items())
+    return "".join(p) + f"<div style='font-size:12px;margin-top:6px;'>{leg}</div>"
+
+
+def _gk_val(v, suffixe: str = "", dec: int = 0) -> str:
+    if v is None or (isinstance(v, float) and v != v):
+        return "—"
+    return f"{v:.{dec}f}{suffixe}".replace(".", ",")
+
+
+def _gk_titre(t: str) -> None:
+    st.markdown(f"<div style='font-family:Oswald,sans-serif;font-size:13px;letter-spacing:0.12em;"
+                f"text-transform:uppercase;color:#9FB8D8;margin:18px 0 8px;'>{t}</div>", unsafe_allow_html=True)
+
+
+def _gk_durees_equipe(gps_raw: pd.DataFrame) -> pd.Series:
+    """Durée de séance par date = médiane des durées GPS des joueuses (les gardiennes n'ont pas de GPS)."""
+    if gps_raw is None or gps_raw.empty or "Durée_min" not in gps_raw.columns:
+        return pd.Series(dtype=float)
+    try:
+        g = ensure_date_column(gps_raw.copy())
+        g = g[g["DATE"].notna()]
+        g["DATE"] = pd.to_datetime(g["DATE"]).dt.normalize()
+        g["_d"] = pd.to_numeric(g["Durée_min"], errors="coerce")
+        return g.groupby(["DATE", "Player"])["_d"].sum().groupby("DATE").median()
+    except Exception:
+        return pd.Series(dtype=float)
+
+
+def render_gardienne(gk: str, saison_sel: str, periode: str, date_deb=None, date_fin=None,
+                     gps_raw: pd.DataFrame = None, role=None) -> None:
+    """Fenêtre « 🧤 Gardiennes » : bandeau, arrêts, jeu aérien et profondeur, jeu au pied,
+    charge (sRPE), évolution et comparaison entre gardiennes. Source : exports Bepro."""
+    import gardiennes_utils as GU
+    st.markdown(f"### 🧤 Gardienne — {gk}")
+    matchs = _gk_matchs_bepro(saison_sel)
+    if periode == "Plage de dates" and date_deb and date_fin:
+        matchs = [m for m in matchs if pd.Timestamp(date_deb) <= m["date"] <= pd.Timestamp(date_fin)]
+    par_match = _gk_stats(gk, matchs)
+    if periode == "Sélectionner des matchs" and par_match:
+        _sel = st.multiselect("Matchs de la gardienne", [m["label"] for m in par_match],
+                              default=[m["label"] for m in par_match], key="perf_gk_matchs")
+        par_match = [m for m in par_match if m["label"] in _sel]
+        matchs = [m for m in matchs if m["label"] in _sel]
+    if not par_match:
+        st.info("Aucun match Bepro de cette gardienne sur la période. Les indicateurs de gardienne "
+                "viennent des exports Bepro (Gestion → Import ou dossier Drive « Data Bepro »).")
+    else:
+        c = GU.cumul(par_match)
+        # ── 1. Bandeau ─────────────────────────────────────────────────────
+        b = st.columns(5)
+        b[0].metric("Matchs", c["matchs"])
+        b[1].metric("Minutes", f"{int(round(c['minutes']))}")
+        b[2].metric("Buts encaissés", c["buts"])
+        b[3].metric("Buts encaissés / 90 min", _gk_val(c["buts_90"], dec=2))
+        b[4].metric("Matchs sans encaisser", c["sans_encaisser"],
+                    help=f"Matchs joués au moins {GU.MINUTES_MATCH_COMPLET} minutes sans but encaissé.")
+
+        # ── 2. Arrêts ──────────────────────────────────────────────────────
+        _gk_titre("Arrêts")
+        ca, cb = st.columns([1, 1])
+        with ca:
+            a1, a2 = st.columns(2)
+            a1.metric("Tirs cadrés subis", c["tirs_cadres"], help="Arrêts + buts encaissés (Bepro n'exporte pas les tirs adverses).")
+            a2.metric("Arrêts", c["arrets"])
+            a3, a4 = st.columns(2)
+            a3.metric("% d'arrêts", _gk_val(c["pct_arrets"], " %"), help="Arrêts ÷ (arrêts + buts encaissés).")
+            a4.metric("Ballons captés", _gk_val(c["pct_captes"], " %"),
+                      help=f"Part des arrêts où le ballon est capté plutôt que repoussé ({c['captes']} captés, {c['repousses']} repoussés).")
+        with cb:
+            st.markdown(_gk_svg_terrain(c["pts_arrets"], {"Capté": "#2ECC71", "Repoussé": "#F5A623", "But": "#E74C3C"}),
+                        unsafe_allow_html=True)
+            st.caption("Position de la gardienne au moment de l'arrêt ou du but.")
+
+        # ── 3. Jeu aérien et profondeur ────────────────────────────────────
+        _gk_titre("Jeu aérien et profondeur")
+        ca, cb = st.columns([1, 1])
+        with ca:
+            a1, a2 = st.columns(2)
+            a1.metric("Sorties aériennes réussies", f"{c['aeriens_ok']} / {c['aeriens']}",
+                      delta=_gk_val(c["pct_aeriens"], " %") if c["aeriens"] else None, delta_color="off")
+            a2.metric("Couvertures / 90 min", _gk_val(c["couv_90"], dec=2), help=f"{c['couvertures']} couverture(s) en profondeur.")
+            st.metric("Distance moyenne au but (couvertures)", _gk_val(c["dist_couv_moy"], " m", 1),
+                      help="Plus elle est grande, plus la gardienne joue haut.")
+        with cb:
+            st.markdown(_gk_svg_terrain(c["pts_interventions"], {"Sortie aérienne": "#1FA8E0",
+                        "Sortie aérienne manquée": "#E74C3C", "Couverture": "#FFD166"}), unsafe_allow_html=True)
+
+        # ── 4. Jeu au pied ─────────────────────────────────────────────────
+        _gk_titre("Jeu au pied")
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("Passes tentées", c["passes"])
+        a2.metric("% de réussite", _gk_val(c["pct_passes"], " %"))
+        a3.metric("Possessions → milieu", _gk_val(c["pct_poss_milieu"], " %"),
+                  help=f"Part des {c['possessions']} possessions lancées par la gardienne (arrêt capté, sortie, relance, passe) "
+                       "qui atteignent le tiers médian.")
+        a4.metric("Possessions → dernier tiers", _gk_val(c["pct_poss_dernier_tiers"], " %"))
+        ca, cb = st.columns([1, 1])
+        with ca:
+            st.markdown("**Par distance**")
+            st.dataframe(GU.tableau_passes(c), hide_index=True, width="stretch",
+                         column_config={"% réussite": st.column_config.NumberColumn(format="%.0f %%")})
+            _tot = sum(c["par_tiers"].values()) or 1
+            st.markdown("**Zone d'arrivée**")
+            st.dataframe(pd.DataFrame(
+                [{"Zone": z, "Passes": c["par_tiers"].get(z, 0), "Part": round(100 * c["par_tiers"].get(z, 0) / _tot)}
+                 for z in GU.ORDRE_TIERS] +
+                [{"Zone": z, "Passes": c["par_couloir"].get(z, 0), "Part": round(100 * c["par_couloir"].get(z, 0) / _tot)}
+                 for z in GU.ORDRE_COULOIRS]), hide_index=True, width="stretch",
+                column_config={"Part": st.column_config.NumberColumn(format="%d %%")})
+            _rel = {k: v for k, v in c["relances"].items() if v}
+            if _rel:
+                st.caption("Relances : " + " · ".join(f"{k} {v}" for k, v in _rel.items()))
+        with cb:
+            st.markdown(_gk_svg_terrain(c["pts_passes"], {True: "#2ECC71", False: "#E74C3C"}, zoom=False, fleches=True),
+                        unsafe_allow_html=True)
+            if c["receveuses"]:
+                st.markdown("**Joueuses qui reçoivent ses passes**")
+                _rec = pd.DataFrame([{"Joueuse": canon_joueuse(n) if not str(n).lower().startswith("player") else n,
+                                      "Passes reçues": k} for n, k in c["receveuses"].most_common()])
+                _rec = _rec.groupby("Joueuse", as_index=False)["Passes reçues"].sum().sort_values("Passes reçues", ascending=False)
+                _rec["Part"] = (100 * _rec["Passes reçues"] / _rec["Passes reçues"].sum()).round()
+                st.dataframe(_rec, hide_index=True, width="stretch",
+                             column_config={"Part": st.column_config.NumberColumn(format="%d %%")})
+
+    # ── 5. Charge et bien-être ─────────────────────────────────────────────
+    _gk_titre("Charge (sRPE)")
+    _rpe = load_rpe_joueuse(gk)
+    if _rpe is None or _rpe.empty:
+        st.info("Aucune RPE saisie pour cette gardienne (Entraînement → 📝 RPE).")
+    else:
+        _fin = pd.Timestamp(date_fin) if periode == "Plage de dates" and date_fin else _rpe["DATE"].max()
+        _deb = _fin - pd.Timedelta(days=27)
+        _q = GU.charge_quotidienne(_rpe, _gk_durees_equipe(gps_raw), _deb, _fin)
+        _mono = GU.monotonie(_q)
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Séances avec RPE (28 j)", int(_q["RPE"].notna().sum()))
+        k2.metric("RPE moyenne", _gk_val(_q["RPE"].mean(), dec=1))
+        k3.metric("sRPE cumulée (28 j)", f"{int(_q['SRPE'].sum())} UA" if _q["DUREE"].notna().any() else "—",
+                  help=None if _q["DUREE"].notna().any() else "Pas de durée de séance connue (aucun GPS de l'équipe).")
+        k4.metric("Monotonie (7 derniers jours)", _gk_val(_mono["Monotonie"].iloc[-1] if not _mono.empty else None, dec=2),
+                  help="Moyenne ÷ écart-type des charges quotidiennes sur 7 jours (Foster). Au-delà de 2 : charge peu variée.")
+        _f = go.Figure(go.Bar(x=_q["DATE"], y=_q["SRPE"], marker_color="#1FA8E0",
+                              customdata=_q[["RPE", "DUREE"]].values,
+                              hovertemplate="%{x|%d/%m} : %{y:.0f} UA<br>RPE %{customdata[0]:.0f} × %{customdata[1]:.0f} min<extra></extra>"))
+        _f.update_layout(height=220, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                         plot_bgcolor="rgba(0,0,0,0)", font=dict(color="#C8D8E8"),
+                         yaxis=dict(title="sRPE (UA)", gridcolor="#1A3A6A"), xaxis=dict(gridcolor="#1A3A6A", tickformat="%d/%m"))
+        st.plotly_chart(_f, width="stretch", config={"displayModeBar": False})
+        if not _mono.empty:
+            st.dataframe(_mono, hide_index=True, width="stretch")
+        st.caption("sRPE = RPE × durée de la séance. Les gardiennes n'ayant pas de GPS, la durée retenue est la "
+                   "durée médiane GPS de l'équipe ce jour-là (à défaut, la durée habituelle des séances).")
+    st.caption("Bien-être : l'app n'a pas encore de questionnaire de bien-être à afficher ici.")
+
+    if not par_match:
+        return
+    # ── 6. Évolution et comparaison ────────────────────────────────────────
+    _gk_titre("Évolution match après match")
+    _ev = pd.DataFrame([{"Match": m["label"], "date": m["date"], **GU.ratios(m), "Buts encaissés": m["buts"]}
+                        for m in par_match])
+    _series = {"% d'arrêts": ("pct_arrets", "#2ECC71"), "% passes réussies": ("pct_passes", "#1FA8E0"),
+               "% possessions → milieu": ("pct_poss_milieu", "#FFD166")}
+    _f = go.Figure()
+    for nom, (col, coul) in _series.items():
+        _f.add_trace(go.Scatter(x=_ev["Match"], y=_ev[col], name=nom, mode="lines+markers",
+                                line=dict(color=coul, width=2), connectgaps=True,
+                                hovertemplate="%{x} : %{y:.0f} %<extra></extra>"))
+    _f.add_trace(go.Bar(x=_ev["Match"], y=_ev["Buts encaissés"], name="Buts encaissés", yaxis="y2",
+                        marker_color="#E74C3C", opacity=0.45))
+    _f.update_layout(height=300, margin=dict(l=10, r=10, t=10, b=10), paper_bgcolor="rgba(0,0,0,0)",
+                     plot_bgcolor="rgba(0,0,0,0)", font=dict(color="#C8D8E8"),
+                     yaxis=dict(range=[0, 105], ticksuffix=" %", gridcolor="#1A3A6A"),
+                     yaxis2=dict(overlaying="y", side="right", showgrid=False, title="Buts", rangemode="tozero", dtick=1),
+                     xaxis=dict(gridcolor="#1A3A6A"), legend=dict(orientation="h", y=-0.25))
+    st.plotly_chart(_f, width="stretch", config={"displayModeBar": False})
+
+    if role == ROLE_JOUEUSE:
+        return
+    _gk_titre("Comparaison des gardiennes (même période)")
+    _rows = []
+    for g in liste_gardiennes() or [gk]:
+        _pm = _gk_stats(g, matchs)
+        if not _pm:
+            continue
+        cg = GU.cumul(_pm)
+        _rows.append({"Gardienne": g, "Matchs": cg["matchs"], "Minutes": int(round(cg["minutes"])),
+                      "Buts enc. / 90": cg["buts_90"], "% arrêts": cg["pct_arrets"], "% captés": cg["pct_captes"],
+                      "% sorties aériennes": cg["pct_aeriens"], "Couvertures / 90": cg["couv_90"],
+                      "Distance couv. (m)": cg["dist_couv_moy"], "% passes": cg["pct_passes"],
+                      "% poss. → milieu": cg["pct_poss_milieu"]})
+    if _rows:
+        _pc = st.column_config.NumberColumn(format="%.0f %%")
+        st.dataframe(pd.DataFrame(_rows), hide_index=True, width="stretch",
+                     column_config={k: _pc for k in ("% arrêts", "% captés", "% sorties aériennes", "% passes", "% poss. → milieu")})
+    else:
+        st.caption("Aucune autre gardienne avec des matchs Bepro sur la période.")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # ONGLET PERFORMANCE — fusion Rapports + Comparaison + Évaluation + GPS
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -13214,6 +13537,8 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
                              if pfc_kpi is not None and not pfc_kpi.empty else []
                     # Joueuses de l'Effectif ayant des données de match
                     _all_p = apply_player_settings(_all_p, _ps_perf)
+                    # Gardiennes : leurs indicateurs viennent de Bepro (fenêtre 🧤), même sans Sportscode
+                    _all_p = sorted(set(_all_p) | set(liste_gardiennes()))
                     _perf_player = st.selectbox("Joueuse", _all_p, key="perf_player_sel") if _all_p else None
                 # Stocker en session_state pour propagation
                 if _perf_player:
@@ -13231,9 +13556,15 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
                     _compare_options.insert(1, "vs une autre joueuse")
                 _perf_compare = st.selectbox("Comparer avec", _compare_options, key="perf_compare_sel")
 
+            try:
+                import gardiennes_utils as _GU
+                _est_gk = bool(_perf_player) and _GU.est_gardienne(get_player_demographics(_perf_player).get("poste1"))
+            except Exception:
+                _est_gk = False
+
             # ── Filtre période ───────────────────────────────────────────────
             _perf_matches_sel = None
-            if _perf_period == "Sélectionner des matchs" and pfc_kpi is not None and not pfc_kpi.empty and _perf_player:
+            if _perf_period == "Sélectionner des matchs" and not _est_gk and pfc_kpi is not None and not pfc_kpi.empty and _perf_player:
                 _pm_all = []
                 if "Adversaire" in pfc_kpi.columns:
                     _pdf2 = pfc_kpi[pfc_kpi["Player"].apply(nettoyer_nom_joueuse) == nettoyer_nom_joueuse(_perf_player)]
@@ -13282,7 +13613,10 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
 
             st.divider()
 
-            if _df_player.empty:
+            if _est_gk:
+                render_gardienne(_perf_player, _saison_sel, _perf_period, _date_deb, _date_fin,
+                                 gps_raw=_gps_raw_df, role=role)
+            elif _df_player.empty:
                 st.info("Aucune donnée technico-tactique pour cette sélection.")
             else:
                 # Agrégation : moyenne pour les percentiles, somme pour Buts
