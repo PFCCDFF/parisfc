@@ -6452,6 +6452,30 @@ def _categorie_match_row(r: dict) -> str:
     return f"U{_m.group(1)}" if _m else ""
 
 
+def get_gardienne_stats_for_matches(match_rows: list, player: str):
+    """Indicateurs de gardienne (gardiennes_utils.cumul) sur les matchs sélectionnés du rapport,
+    depuis les exports Bepro ; None si la joueuse n'est pas gardienne (poste 1 de sa fiche) ou
+    si aucun match sélectionné n'a d'export Bepro où elle figure."""
+    try:
+        import gardiennes_utils as GU
+        if not match_rows or not GU.est_gardienne(get_player_demographics(player).get("poste1")):
+            return None
+        from bepro_utils import bepro_minutes, find_bepro_match, match_player_name
+        bepro = _load_bepro_cached(_bepro_folder_signature())
+        parts = []
+        for r in match_rows:
+            bdf = find_bepro_match(bepro, r.get("date"), r.get("adversaire", ""), _categorie_match_row(r))
+            if bdf is None:
+                continue
+            nm = match_player_name(player, bdf["player"].dropna().unique().tolist())
+            if nm:
+                parts.append(GU.stats_match(bdf, nm, bepro_minutes(bdf, nm)))
+        return GU.cumul(parts) if parts else None
+    except Exception as e:
+        _warn(f"Gardienne : indicateurs Bepro non calculés → {e}")
+        return None
+
+
 def get_bepro_kpi_scores(match_rows: list, player: str, gps_match_df=None) -> dict:
     """Indicateurs tactiques (Rigueur, Récupération, … — mêmes create_metrics / create_kpis
     que Sportscode, percentiles parmi les joueuses du match) calculés depuis Bepro, moyennés
@@ -10813,6 +10837,7 @@ def build_tactical_report_html(
     bepro_stats: dict = None,
     temps_compo: float = None,
     temps_saisi: float = None,
+    gardienne: dict = None,
 ) -> str:
     """Rapport de match individuel A4 paysage (v5, charte navy) :
     1. Identité (nom, date de naissance, pied fort, postes 1/2) + contexte (adversaire/score
@@ -11146,6 +11171,53 @@ def build_tactical_report_html(
             _low = "".join(f'<div class="tr"><span class="tn">{i + 1}</span><span>{k}</span><b>{int(round(v))}</b></div>'
                            for i, (k, v) in enumerate(reversed(_kv[-2:])))
             forces_cards = card("Top 3 points forts", _top) + card("Top 2 axes de progression", _low)
+
+    # ── Gardienne (gardiennes_utils.cumul, exports Bepro) : cartes de gardienne à la place
+    # des passes / offensif / défensif / GPS (pas de GPS gardienne) et de l'araignée ────
+    if gardienne:
+        import gardiennes_utils as _GU
+        _g = gardienne
+        _v = lambda x, suf="", dec=0: "—" if x is None else f"{x:.{dec}f}{suf}".replace(".", ",")
+        gen = row("Temps de jeu", f"{int(round(_g['minutes']))}'")
+        if _g["matchs"] > 1:
+            gen += f'<div class="note">{_g["matchs"]} matchs (Bepro)</div>'
+        gen += row("Buts encaissés", _g["buts"], f'<span class="pc">({_v(_g["buts_90"], "", 2)} / 90 min)</span>' if _g["matchs"] > 1 else "")
+        if _g["matchs"] > 1:
+            gen += row("Matchs sans encaisser", _g["sans_encaisser"])
+        arr = (row("Tirs cadrés subis", _g["tirs_cadres"])
+               + row("Arrêts", _g["arrets"], _pct_txt(_g["arrets"], _g["tirs_cadres"]))
+               + row("Captés / repoussés", f'{_g["captes"]} / {_g["repousses"]}'))
+        aer = (row("Sorties aériennes réussies", f'{_g["aeriens_ok"]}/{_g["aeriens"]}', _pct_txt(_g["aeriens_ok"], _g["aeriens"]))
+               + row("Couvertures en profondeur", _g["couvertures"],
+                     f'<span class="pc">({_v(_g["couv_90"], "", 1)} / 90)</span>' if _g["couvertures"] else "")
+               + row("Distance moyenne au but", _v(_g["dist_couv_moy"], " m", 1)))
+        _pd = _g["par_distance"]
+        pied = row("Total", _g["passes"], _pct_txt(_g["passes_ok"], _g["passes"]))
+        for _lib, _cle in (("Courtes", "Courte"), ("Moyennes", "Moyenne"), ("Longues", "Longue")):
+            _n, _ok = _pd.get(_cle, [0, 0])
+            pied += row(_lib, _n, _pct_txt(_ok, _n))
+        pied += row("Vers le tiers médian", _g["par_tiers"].get("Tiers médian", 0))
+        pied += row("Vers le tiers offensif", _g["par_tiers"].get("Tiers offensif", 0))
+        _rel = _g["relances"]
+        pied += row("Relances main / 6 m", f'{_rel.get("Main", 0)} / {_rel.get("Dégagement 6 m", 0)}')
+        poss = (row("Possessions lancées", _g["possessions"])
+                + row("→ atteignent le milieu", _g["poss_milieu"], _pct_txt(_g["poss_milieu"], _g["possessions"]))
+                + row("→ atteignent le dernier tiers", _g["poss_dernier_tiers"],
+                      _pct_txt(_g["poss_dernier_tiers"], _g["possessions"])))
+        col1 = card("Général", gen) + card("Arrêts", arr) + card("Jeu aérien et profondeur", aer)
+        col2 = card("Jeu au pied <span class='ctl'>(% réussite)</span>", pied) + card("Possessions lancées", poss)
+        _pts = list(_g["pts_arrets"]) + [p for p in _g["pts_interventions"]]
+        _svg = _gk_svg_terrain(_pts, {"Capté": "#2ECC71", "Repoussé": "#F5A623", "But": "#E74C3C",
+                                      "Sortie aérienne": "#1FA8E0", "Sortie aérienne manquée": "#B57EDC",
+                                      "Couverture": "#FFFFFF"})
+        # Grande carte = arrêts et interventions (but en bas) ; la heatmap passe dans la petite
+        spider_card = heat_card.replace('gcard g-heat', 'gcard g-spider').replace(
+            '<img ', '<img style="width:100%;height:auto;display:block;" ')
+        heat_card = (f'<div class="gcard g-heat"><div class="gt"><b>Arrêts et interventions</b> · '
+                     f'position de la gardienne</div><div style="flex:1;display:flex;flex-direction:column;'
+                     f'justify-content:center;align-items:center;font-size:11px;">{_svg}</div></div>')
+        forces_cards = ""
+        _src_tech = "Bepro"
 
     _footer_lbl = " · ".join(x for x in [mi.get("label", "") or "", f"Données techniques : {_src_tech}"] if x)
 
@@ -11781,6 +11853,7 @@ def _render_gps_match_tab(gps_match: "pd.DataFrame", player_name: str, permissio
                         kpi_scores=report_kpi_scores(st.session_state.get("pfc_kpi_all"), sel_tac_player, [sel_row], gps_match_df),
                         temps_compo=get_compo_minutes(st.session_state.get("pfc_kpi_all"), sel_tac_player, [sel_row]),
                         bepro_stats=_bepro_ok(get_bepro_stats_for_matches([sel_row], sel_tac_player)),
+                        gardienne=get_gardienne_stats_for_matches([sel_row], sel_tac_player),
                     )
                     st.iframe(html_report, height=820)
 
@@ -13942,7 +14015,8 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
                             kpi_scores=report_kpi_scores(st.session_state.get("pfc_kpi_all"), _sp, _srs, _gps_match_df),
                             temps_compo=get_compo_minutes(st.session_state.get("pfc_kpi_all"), _sp, _srs),
                             tactic_dfs=[r["tac_obj"].get("df") for r in _srs] if len(_srs) > 1 else None,
-                            bepro_stats=_bepro_ok(get_bepro_stats_for_matches(_srs, _sp)))
+                            bepro_stats=_bepro_ok(get_bepro_stats_for_matches(_srs, _sp)),
+                            gardienne=get_gardienne_stats_for_matches(_srs, _sp))
                         _html_js = json.dumps(_html).replace('</script', '<\\/script')
                         _pjs = ('<script>function pr(){var w=window.open("","_blank","width=1200,height=900");'
                                 'var _h=' + _html_js + ';'
