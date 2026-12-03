@@ -1209,16 +1209,19 @@ def render_projection_terrain(df: pd.DataFrame, lib_saison: str) -> None:
             _a = None if r["naissance"] is None or pd.isna(r["naissance"]) or r["naissance"] == 9999 \
                 else int(r["naissance"])
             fond, txt = PU.teinte(_a, _vieille, _jeune)
-            _piste = " piste" if r["statut"] in PU.PISTES else ""
+            # Bordure = statut (Contrat pro / Convention / Non conventionnée) ; piste = « ? »
+            _bord = {"Contrat pro": " pro", "Convention": " conv", "Non conventionnée": " nonconv"}.get(
+                r.get("contrat") or "", "")
+            _q = " ?" if r["statut"] in PU.PISTES else ""
             _det = [str(_a or "?")]
             if r.get("niveau") in PU.NIVEAUX:
                 _det.append(f"N{r['niveau'][-1]}")
             if _eq_f is None and r.get("equipe"):
                 _det.append(r["equipe"])
             _vig.append(
-                f"<div class='vig{_piste}' style='background:{fond};color:{txt}' "
+                f"<div class='vig{_bord}' style='background:{fond};color:{txt}' "
                 f"title='{_esc(r['joueuse'])} · {_esc(r['statut'])}'>"
-                f"<span class='nom'>{_esc(r['joueuse'])}</span>"
+                f"<span class='nom'>{_esc(r['joueuse'])}{_q}</span>"
                 f"<span class='an'>{_esc(' · '.join(_det))}</span></div>")
         _plus = (f"<div class='plus'>+{len(js) - PU.VIGNETTES_PAR_POSTE} autre(s)</div>"
                  if len(js) > PU.VIGNETTES_PAR_POSTE else "")
@@ -1258,7 +1261,11 @@ body {{ margin: 0; background: transparent; font-family: Inter, 'Segoe UI', Robo
   box-shadow: 0 .08cqw .3cqw rgba(0,0,0,.35); overflow: hidden; }}
 .nom {{ font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
 .an {{ font-size: .72cqw; font-weight: 600; opacity: .9; white-space: nowrap; }}
-.piste {{ border: .13cqw dashed rgba(255,255,255,.95); }}
+.pro {{ border: .3cqw solid #E53935; }}
+.conv {{ border: .3cqw solid #7FD3F7; }}
+.nonconv {{ border: .18cqw dashed #FFFFFF; }}
+.cle {{ display: inline-block; width: 2.2cqw; height: 1.1cqw; border-radius: .3cqw; vertical-align: middle;
+  margin-right: .35cqw; background: #8FB3D9; }}
 .vide {{ background: rgba(255,255,255,.10); border: .08cqw dashed rgba(255,255,255,.45); box-shadow: none; }}
 .plus {{ text-align: center; font-size: .78cqw; color: #FFFFFF; font-weight: 700; }}
 .leg {{ display: flex; flex-wrap: wrap; align-items: center; gap: .8cqw; justify-content: center; margin-top: .8cqw;
@@ -1278,7 +1285,8 @@ body {{ margin: 0; background: transparent; font-family: Inter, 'Segoe UI', Robo
   <div class="ligne" style="right:-1%;top:22%;bottom:22%;width:15%;border-right:none"></div>
   {''.join(_blocs)}
 </div>
-<div class="leg">{_ages}<span class="sep">|</span><span>Bordure en pointillés = piste (à définir, incertaine, recrue ciblée)</span>
+<div class="leg">{_ages}<span class="sep">|</span><span><i class="cle pro"></i>Contrat pro</span><span><i class="cle conv"></i>Convention</span>
+<span><i class="cle nonconv"></i>Non conventionnée</span><span class="sep">|</span><span>? = piste (à définir, incertaine, recrue ciblée)</span>
 <span class="sep">|</span><span>N1 / N2 / N3 = niveau</span><span class="sep">|</span><span>{_esc(_tri)}</span></div>
 </div></div>
 <script>
