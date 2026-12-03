@@ -41,9 +41,9 @@ KINES = ["Jordan", "Baptiste"]
 
 # Colonnes de la table ↔ en-têtes du classeur
 COLONNES_EXCEL = {
-    "date": "Date", "joueuse": "Joueuse", "type_seance": "Type de Séance", "zone": "Zone / Région",
-    "type_blessure": "Type de blessure", "disponibilite": "Disponibilité lendemain",
-    "observations": "Observations / Notes Kiné", "kine": "Kiné",
+    "date": "Date", "joueuse": "Joueuse", "action": "Type de Séance", "zone": "Zone / Région",
+    "type_blessure": "Type de blessure", "statut": "Disponibilité lendemain",
+    "resume": "Observations / Notes Kiné", "praticien": "Kiné",
 }
 
 
@@ -65,7 +65,7 @@ def empreinte(ligne: dict) -> str:
     """Identifiant d'une séance (date, joueuse, type, zone, kiné, observations) : un même
     fichier importé deux fois — ou une séance déjà saisie dans l'app — n'est pas doublé."""
     d = pd.Timestamp(ligne.get("date")).date().isoformat() if ligne.get("date") is not None else ""
-    cle = "|".join([d] + [_norm(ligne.get(k)) for k in ("joueuse", "type_seance", "zone", "kine", "observations")])
+    cle = "|".join([d] + [_norm(ligne.get(k)) for k in ("joueuse", "action", "zone", "praticien", "resume")])
     return hashlib.sha1(cle.encode("utf-8")).hexdigest()
 
 
@@ -135,8 +135,8 @@ def statut_equipe(df: pd.DataFrame, aujourd_hui=None) -> pd.DataFrame:
     for j, g in d.groupby("joueuse"):
         der = g.iloc[-1]
         out.append({
-            "Joueuse": j, "Dernière séance": der["date"].date(), "Disponibilité": der.get("disponibilite") or "",
-            "Zone": der.get("zone") or "", "Blessure": der.get("type_blessure") or "", "Kiné": der.get("kine") or "",
+            "Joueuse": j, "Dernière séance": der["date"].date(), "Disponibilité": der.get("statut") or "",
+            "Zone": der.get("zone") or "", "Blessure": der.get("type_blessure") or "", "Kiné": der.get("praticien") or "",
             "7 j": int((g["date"] > ref - pd.Timedelta(days=7)).sum()),
             "30 j": int((g["date"] > ref - pd.Timedelta(days=30)).sum()),
             "Total": int(len(g)),
@@ -155,21 +155,21 @@ def resume_joueuse(df: pd.DataFrame) -> dict:
     d = df.sort_values("date")
     return {
         "n": int(len(d)),
-        "n_reeduc": int(d["type_seance"].map(lambda t: COMPTE_REEDUCATION.get(t, False)).sum()),
+        "n_reeduc": int(d["action"].map(lambda t: COMPTE_REEDUCATION.get(t, False)).sum()),
         "premiere": d["date"].iloc[0].date(), "derniere": d["date"].iloc[-1].date(),
-        "dispo": d["disponibilite"].dropna().iloc[-1] if d["disponibilite"].notna().any() else "",
+        "dispo": d["statut"].dropna().iloc[-1] if d["statut"].notna().any() else "",
         "zones": list(d["zone"].dropna().value_counts().items()),
-        "types": list(d["type_seance"].dropna().value_counts().items()),
+        "types": list(d["action"].dropna().value_counts().items()),
     }
 
 
 def seances_par_semaine(df: pd.DataFrame) -> pd.DataFrame:
     """Nombre de séances par semaine (lundi) et type de séance — pour un graphique empilé."""
     if df is None or df.empty:
-        return pd.DataFrame(columns=["semaine", "type_seance", "n"])
+        return pd.DataFrame(columns=["semaine", "action", "n"])
     d = df.assign(semaine=df["date"].dt.to_period("W-SUN").dt.start_time,
-                  type_seance=df["type_seance"].fillna("Non précisé"))
-    return d.groupby(["semaine", "type_seance"]).size().reset_index(name="n")
+                  action=df["action"].fillna("Non précisé"))
+    return d.groupby(["semaine", "action"]).size().reset_index(name="n")
 
 
 # Zones détaillées du classeur (côté compris) → zones du schéma corporel du bilan médical

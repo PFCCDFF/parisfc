@@ -37,7 +37,7 @@ class TestLecture(unittest.TestCase):
         self.assertEqual(sorted(rej["motif"]), ["date manquante", "joueuse manquante"])
         self.assertEqual(rej[rej.motif == "joueuse manquante"]["ligne_excel"].iloc[0], 7)
         r = ok.iloc[0]
-        self.assertEqual((r["joueuse"], r["zone"], r["kine"]), ("WAPELABWEBE Sharon", "Cheville G", "Jordan"))
+        self.assertEqual((r["joueuse"], r["zone"], r["praticien"]), ("WAPELABWEBE Sharon", "Cheville G", "Jordan"))
 
     def test_onglet_absent(self):
         buf = io.BytesIO()
@@ -46,8 +46,8 @@ class TestLecture(unittest.TestCase):
             K.lire_classeur(buf.getvalue())
 
     def test_empreinte_insensible_casse_accents(self):
-        a = dict(zip(["date", "joueuse", "type_seance", "zone", "type_blessure", "disponibilite", "observations", "kine"], L2))
-        b = dict(a, joueuse="MANE MELITA", observations="  ras ")
+        a = dict(zip(["date", "joueuse", "action", "zone", "type_blessure", "statut", "resume", "praticien"], L2))
+        b = dict(a, joueuse="MANE MELITA", resume="  ras ")
         self.assertEqual(K.empreinte(a), K.empreinte(b))
         self.assertNotEqual(K.empreinte(a), K.empreinte(dict(a, zone="Poignet/Main G")))
 
@@ -62,12 +62,12 @@ class TestLecture(unittest.TestCase):
 class TestSuivi(unittest.TestCase):
     def setUp(self):
         self.df = pd.DataFrame([
-            {"id": 1, "date": pd.Timestamp("2026-11-01"), "joueuse": "A", "type_seance": "Renforcement musculaire",
-             "zone": "Genou D", "type_blessure": "Aiguë", "disponibilite": "Indisponible", "kine": "Jordan"},
-            {"id": 2, "date": pd.Timestamp("2026-11-10"), "joueuse": "A", "type_seance": "Strapping / Tape",
-             "zone": "Genou D", "type_blessure": "Aiguë", "disponibilite": "Disponible", "kine": "Jordan"},
-            {"id": 3, "date": pd.Timestamp("2026-11-05"), "joueuse": "B", "type_seance": "Bilan / Évaluation",
-             "zone": "Dos", "type_blessure": "Surcharge", "disponibilite": "Indisponible", "kine": "Baptiste"},
+            {"id": 1, "date": pd.Timestamp("2026-11-01"), "joueuse": "A", "action": "Renforcement musculaire",
+             "zone": "Genou D", "type_blessure": "Aiguë", "statut": "Indisponible", "praticien": "Jordan"},
+            {"id": 2, "date": pd.Timestamp("2026-11-10"), "joueuse": "A", "action": "Strapping / Tape",
+             "zone": "Genou D", "type_blessure": "Aiguë", "statut": "Disponible", "praticien": "Jordan"},
+            {"id": 3, "date": pd.Timestamp("2026-11-05"), "joueuse": "B", "action": "Bilan / Évaluation",
+             "zone": "Dos", "type_blessure": "Surcharge", "statut": "Indisponible", "praticien": "Baptiste"},
         ])
 
     def test_statut_equipe(self):

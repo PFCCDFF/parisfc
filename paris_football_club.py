@@ -904,7 +904,7 @@ def enregistrer_seance_kine(champs: dict, saisi_par: str, seance_id: int = None)
         return "Base de données indisponible."
     _row = dict(champs)
     _row["date"] = pd.Timestamp(_row["date"]).date().isoformat()
-    for _k in ("type_seance", "zone", "type_blessure", "disponibilite", "observations", "kine"):
+    for _k in ("action", "zone", "type_blessure", "statut", "resume", "praticien"):
         _row[_k] = (str(_row.get(_k) or "").strip() or None)
     _row["empreinte"] = KU.empreinte(_row)
     try:
@@ -959,17 +959,17 @@ def _kine_carte_html(r) -> str:
     def _v(c):
         x = r.get(c)
         return "" if x is None or (isinstance(x, float) and pd.isna(x)) else str(x).strip()
-    _c = _KINE_COUL_DISPO.get(_v("disponibilite"), "#9FB8D8")
+    _c = _KINE_COUL_DISPO.get(_v("statut"), "#9FB8D8")
     return (
         "<div style='background:rgba(16,46,100,.42);border:1px solid rgba(255,255,255,.14);"
         f"border-left:3px solid {_c};border-radius:8px;padding:9px 13px;margin-bottom:8px;'>"
         "<div style='display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;'>"
-        f"<b style='color:#FFF;'>{r['date'].strftime('%d/%m/%Y')} · {_esc(_v('type_seance') or 'Séance')}</b>"
-        f"<span style='color:#9FB8D8;font-size:12.5px;'>{_esc(' · '.join(x for x in [_v('zone'), _v('type_blessure'), _v('kine')] if x))}</span></div>"
-        + (f"<div style='margin-top:3px;font-size:12.5px;color:{_c};'>Lendemain : {_esc(_v('disponibilite'))}</div>"
-           if _v("disponibilite") else "")
-        + (f"<div style='margin-top:5px;color:#E6EEF8;font-size:13.5px;white-space:pre-wrap;'>{_esc(_v('observations'))}</div>"
-           if _v("observations") else "")
+        f"<b style='color:#FFF;'>{r['date'].strftime('%d/%m/%Y')} · {_esc(_v('action') or 'Séance')}</b>"
+        f"<span style='color:#9FB8D8;font-size:12.5px;'>{_esc(' · '.join(x for x in [_v('zone'), _v('type_blessure'), _v('praticien')] if x))}</span></div>"
+        + (f"<div style='margin-top:3px;font-size:12.5px;color:{_c};'>Lendemain : {_esc(_v('statut'))}</div>"
+           if _v("statut") else "")
+        + (f"<div style='margin-top:5px;color:#E6EEF8;font-size:13.5px;white-space:pre-wrap;'>{_esc(_v('resume'))}</div>"
+           if _v("resume") else "")
         + "</div>")
 
 
@@ -981,18 +981,18 @@ def _kine_champs(prefix: str, defauts: dict, kines: list) -> dict:
         return liste.index(v) if v in liste else defaut
     c1, c2 = st.columns(2)
     type_seance = c1.selectbox("Type de séance", KU.TYPES_SEANCE,
-                               index=_idx(KU.TYPES_SEANCE, defauts.get("type_seance")), key=f"{prefix}_type")
+                               index=_idx(KU.TYPES_SEANCE, defauts.get("action")), key=f"{prefix}_type")
     zone = c2.selectbox("Zone / Région", KU.ZONES, index=_idx(KU.ZONES, defauts.get("zone")), key=f"{prefix}_zone")
     c3, c4, c5 = st.columns(3)
     type_blessure = c3.selectbox("Type de blessure", KU.TYPES_BLESSURE,
                                  index=_idx(KU.TYPES_BLESSURE, defauts.get("type_blessure"), 1), key=f"{prefix}_bless")
     disponibilite = c4.selectbox("Disponibilité lendemain", KU.DISPONIBILITES,
-                                 index=_idx(KU.DISPONIBILITES, defauts.get("disponibilite")), key=f"{prefix}_dispo")
-    kine = c5.selectbox("Kiné", kines, index=_idx(kines, defauts.get("kine")), key=f"{prefix}_kine")
-    observations = st.text_area("Observations / notes kiné", value=defauts.get("observations") or "",
+                                 index=_idx(KU.DISPONIBILITES, defauts.get("statut")), key=f"{prefix}_dispo")
+    kine = c5.selectbox("Kiné", kines, index=_idx(kines, defauts.get("praticien")), key=f"{prefix}_kine")
+    observations = st.text_area("Observations / notes kiné", value=defauts.get("resume") or "",
                                 height=150, key=f"{prefix}_obs")
-    return {"type_seance": type_seance, "zone": zone, "type_blessure": type_blessure,
-            "disponibilite": disponibilite, "kine": kine, "observations": observations}
+    return {"action": type_seance, "zone": zone, "type_blessure": type_blessure,
+            "statut": disponibilite, "praticien": kine, "resume": observations}
 
 
 # ── Projection : effectif prévisionnel (table projection_effectif, projection_utils.py) ──
@@ -1318,8 +1318,8 @@ def render_kine_import(df_kine: pd.DataFrame, user_profile: str) -> None:
     _e.metric("Ignorées", len(_rej))
     if not _rej.empty:
         st.warning("Lignes ignorées (à compléter dans le classeur) :")
-        st.dataframe(_rej[["ligne_excel", "date", "joueuse", "type_seance", "motif"]].rename(columns={
-            "ligne_excel": "Ligne Excel", "date": "Date", "joueuse": "Joueuse", "type_seance": "Type",
+        st.dataframe(_rej[["ligne_excel", "date", "joueuse", "action", "motif"]].rename(columns={
+            "ligne_excel": "Ligne Excel", "date": "Date", "joueuse": "Joueuse", "action": "Type",
             "motif": "Motif"}), hide_index=True, width="stretch",
             column_config={"Date": st.column_config.DateColumn(format="DD/MM/YYYY")})
     _eff = set(liste_effectif())
@@ -1330,7 +1330,7 @@ def render_kine_import(df_kine: pd.DataFrame, user_profile: str) -> None:
     if _nouv.empty:
         return
     with st.expander(f"Aperçu des {len(_nouv)} séances à importer"):
-        st.dataframe(_nouv[["date", "joueuse", "type_seance", "zone", "disponibilite", "kine"]],
+        st.dataframe(_nouv[["date", "joueuse", "action", "zone", "statut", "praticien"]],
                      hide_index=True, width="stretch",
                      column_config={"date": st.column_config.DateColumn("Date", format="DD/MM/YYYY")})
     if st.button(f"📥 Importer {len(_nouv)} séance(s)", type="primary", key="kine_import_go"):
@@ -1357,8 +1357,8 @@ def render_kine_joueuse(dj: pd.DataFrame, cle: str) -> None:
                    + "  —  Types : " + " · ".join(f"{t} ({n})" for t, n in _res["types"]))
     _sem = KU.seances_par_semaine(dj)
     if not _sem.empty:
-        _fig = px.bar(_sem, x="semaine", y="n", color="type_seance",
-                      labels={"semaine": "Semaine", "n": "Séances", "type_seance": "Type"})
+        _fig = px.bar(_sem, x="semaine", y="n", color="action",
+                      labels={"semaine": "Semaine", "n": "Séances", "action": "Type"})
         _fig.update_layout(height=280, margin=dict(l=10, r=10, t=10, b=10), barmode="stack",
                            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                            font=dict(color="#C8D8E8"), legend=dict(orientation="h", y=-0.25),
@@ -18318,16 +18318,16 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                             # Séance de kiné / réathlétisation : trame de l'onglet « Saisie Séances »
                             # du classeur de suivi kiné (table seances_kine).
                             import kine_utils as _KU
-                            _kines = _KU.KINES + sorted(set(_med_kine_df["kine"].dropna()) - set(_KU.KINES)) \
+                            _kines = _KU.KINES + sorted(set(_med_kine_df["praticien"].dropna()) - set(_KU.KINES)) \
                                 if not _med_kine_df.empty else list(_KU.KINES)
                             _k_prec = (_med_kine_df[_med_kine_df["joueuse"] == _ma_joueuse]
                                        if not _med_kine_df.empty else pd.DataFrame())
                             _k_def = {}
                             if not _k_prec.empty:
                                 _kp = _k_prec.iloc[0]
-                                _k_def = {k: _kp.get(k) for k in ("type_seance", "zone", "type_blessure", "kine")}
-                                st.caption(f"Dernière séance : {_kp['date']:%d/%m/%Y} · {_kp.get('type_seance') or ''} · "
-                                           f"{_kp.get('zone') or ''} · lendemain : {_kp.get('disponibilite') or '—'} "
+                                _k_def = {k: _kp.get(k) for k in ("action", "zone", "type_blessure", "praticien")}
+                                st.caption(f"Dernière séance : {_kp['date']:%d/%m/%Y} · {_kp.get('action') or ''} · "
+                                           f"{_kp.get('zone') or ''} · lendemain : {_kp.get('statut') or '—'} "
                                            "(zone, blessure et kiné repris par défaut)")
                             _k_champs = _kine_champs(f"med_add_kine_{_ma_joueuse}", _k_def, _kines)
                             if st.button("➕ Ajouter la séance", type="primary", key="med_add_kine_btn"):
@@ -18438,9 +18438,9 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                             st.caption("Aucune séance de kiné enregistrée.")
                         else:
                             import kine_utils as _KU
-                            _kines_j = _KU.KINES + sorted(set(_med_kine_df["kine"].dropna()) - set(_KU.KINES))
-                            _k_opts = {f"{r['joueuse']} — {r.get('type_seance') or ''} — {r.get('zone') or ''} — "
-                                       f"{r.get('kine') or ''}": int(r["id"]) for _, r in _k_jour.iterrows()}
+                            _kines_j = _KU.KINES + sorted(set(_med_kine_df["praticien"].dropna()) - set(_KU.KINES))
+                            _k_opts = {f"{r['joueuse']} — {r.get('action') or ''} — {r.get('zone') or ''} — "
+                                       f"{r.get('praticien') or ''}": int(r["id"]) for _, r in _k_jour.iterrows()}
                             _k_choix = st.selectbox("Séance", list(_k_opts), key="med_kine_edit_pick")
                             _k_id = _k_opts[_k_choix]
                             _k_l = _k_jour[_k_jour["id"] == _k_id].iloc[0]
