@@ -131,6 +131,81 @@ def consultations_pathologie(visites: pd.DataFrame, pathologie_id: int) -> pd.Da
     return v.sort_values("date")
 
 
+EXAMENS = ["Radiographie", "Échographie", "IRM", "Scanner", "Bilan sanguin", "ECG", "Échographie cardiaque",
+           "Épreuve d'effort", "Isocinétisme", "Autre"]
+STATUTS_EXAMEN = ["À prescrire", "Ordonnance remise", "RDV pris", "Résultats à récupérer", "Résultats reçus"]
+STATUTS_EXAMEN_CLOS = {"Résultats reçus"}
+
+
+def examens_en_attente(examens: pd.DataFrame, joueuse: Optional[str] = None) -> pd.DataFrame:
+    """Examens non clos (tout statut sauf « Résultats reçus »), du plus ancien au plus récent."""
+    if examens is None or examens.empty:
+        return pd.DataFrame()
+    e = examens[~examens["statut"].isin(STATUTS_EXAMEN_CLOS)]
+    if joueuse is not None:
+        e = e[e["joueuse"] == joueuse]
+    return e.sort_values("id")
+
+
+def rdv_a_venir(visites: pd.DataFrame, aujourd_hui: Optional[date] = None, details: bool = False) -> pd.DataFrame:
+    """RDV complémentaires à venir (date ≥ aujourd'hui), triés par date et heure. details=False :
+    seulement joueuse, date et heure (vue staff : le spécialiste peut révéler la pathologie)."""
+    t = pd.Timestamp(aujourd_hui or date.today())
+    cols = ["Joueuse", "Date", "Heure"] + (["Spécialiste", "Médecin", "Lieu"] if details else [])
+    if visites is None or visites.empty or "rdv_date" not in visites.columns:
+        return pd.DataFrame(columns=cols)
+    v = visites[visites["rdv_date"].notna()].copy()
+    v["_d"] = pd.to_datetime(v["rdv_date"], errors="coerce")
+    v = v[v["_d"] >= t.normalize()]
+    if v.empty:
+        return pd.DataFrame(columns=cols)
+    v["_h"] = v["rdv_heure"].fillna("") if "rdv_heure" in v.columns else ""
+    v = v.sort_values(["_d", "_h"])
+    out = pd.DataFrame({"Joueuse": v["joueuse"].values, "Date": v["_d"].dt.date.values, "Heure": v["_h"].values})
+    if details:
+        out["Spécialiste"] = v.get("rdv_specialiste").values
+        out["Médecin"] = v.get("rdv_medecin", pd.Series([None] * len(v))).values
+        out["Lieu"] = v.get("rdv_adresse", pd.Series([None] * len(v))).values
+    return out[cols].reset_index(drop=True)
+
+
+TYPES_ANTECEDENT = ["Médical", "Chirurgical", "Traumatique"]
+PERTINENCES = ["Majeure", "Modérée", "Mineure"]
+
+
+def antecedents_joueuse(manuels: pd.DataFrame, pathologies: pd.DataFrame, joueuse: str,
+                        pertinence_min: str = "Mineure") -> pd.DataFrame:
+    """Antécédents d'une joueuse : saisis à la main (table antecedents) + pathologies
+    traumatiques du dossier (toujours affichées, sans pertinence). `pertinence_min` filtre les
+    antécédents manuels (« Majeure » = seulement les majeurs). Colonnes : id, Type, Libellé,
+    Date, Pertinence, Source (« Saisie » / « Pathologie »), Commentaire."""
+    cols = ["id", "Type", "Libellé", "Date", "Pertinence", "Source", "Commentaire"]
+    rows = []
+    seuil = PERTINENCES.index(pertinence_min) if pertinence_min in PERTINENCES else len(PERTINENCES) - 1
+    if manuels is not None and not manuels.empty:
+        for _, r in manuels[manuels["joueuse"] == joueuse].iterrows():
+            pert = r.get("pertinence")
+            if pert in PERTINENCES and PERTINENCES.index(pert) > seuil:
+                continue
+            rows.append({"id": int(r["id"]), "Type": r.get("type"), "Libellé": r.get("libelle"),
+                         "Date": None if _vide(r.get("date_evt")) else pd.to_datetime(r.get("date_evt")).date(),
+                         "Pertinence": pert, "Source": "Saisie",
+                         "Commentaire": None if _vide(r.get("commentaire")) else r.get("commentaire")})
+    for _, r in antecedents_traumatiques(pathologies, joueuse).iterrows():
+        cote = r.get("cote")
+        cote = f" {str(cote).lower()}" if cote and not _vide(cote) and cote != "Non applicable" else ""
+        rows.append({"id": int(r["id"]), "Type": "Traumatique",
+                     "Libellé": f"{r.get('libelle')} · {r.get('zone') or '?'}{cote}",
+                     "Date": None if _vide(r.get("date_debut")) else pd.to_datetime(r.get("date_debut")).date(),
+                     "Pertinence": None, "Source": "Pathologie", "Commentaire": None})
+    out = pd.DataFrame(rows, columns=cols)
+    if not out.empty:
+        out["_t"] = out["Type"].map(lambda x: TYPES_ANTECEDENT.index(x) if x in TYPES_ANTECEDENT else 9)
+        out["_d"] = pd.to_datetime(out["Date"], errors="coerce")
+        out = out.sort_values(["_t", "_d"], ascending=[True, False], na_position="last").drop(columns=["_t", "_d"])
+    return out.reset_index(drop=True)
+
+
 def antecedents_traumatiques(pathologies: pd.DataFrame, joueuse: str) -> pd.DataFrame:
     """Pathologies traumatiques de la joueuse (les atraumatiques — viroses… — n'y figurent pas)."""
     if pathologies is None or pathologies.empty:

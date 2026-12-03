@@ -71,6 +71,44 @@ class TestDossier(unittest.TestCase):
         self.assertEqual(M.antecedents_traumatiques(pathologies(), "A")["libelle"].tolist(), ["Entorse LLI"])
         self.assertIn("Genou gauche", M.libelle_pathologie(pathologies().iloc[0]))
 
+    def test_antecedents(self):
+        man = pd.DataFrame([
+            {"id": 1, "joueuse": "A", "type": "Chirurgical", "libelle": "Appendicectomie", "date_evt": "2019-05-01",
+             "pertinence": "Mineure", "commentaire": None},
+            {"id": 2, "joueuse": "A", "type": "Médical", "libelle": "Asthme d'effort", "date_evt": None,
+             "pertinence": "Majeure", "commentaire": "Ventoline"},
+            {"id": 3, "joueuse": "B", "type": "Médical", "libelle": "X", "date_evt": None,
+             "pertinence": "Majeure", "commentaire": None},
+        ])
+        a = M.antecedents_joueuse(man, pathologies(), "A")
+        self.assertEqual(a["Type"].tolist(), ["Médical", "Chirurgical", "Traumatique"])
+        self.assertEqual(a["Source"].tolist(), ["Saisie", "Saisie", "Pathologie"])
+        self.assertNotIn("Virose", " ".join(a["Libellé"]))  # atraumatique exclue
+        maj = M.antecedents_joueuse(man, pathologies(), "A", "Majeure")
+        self.assertEqual(maj["Libellé"].tolist()[:1], ["Asthme d'effort"])
+        self.assertEqual(len(maj), 2)  # + la pathologie traumatique, toujours affichée
+
+    def test_examens_et_rdv(self):
+        ex = pd.DataFrame([{"id": 1, "joueuse": "A", "examen": "IRM", "statut": "RDV pris"},
+                           {"id": 2, "joueuse": "A", "examen": "Radiographie", "statut": "Résultats reçus"},
+                           {"id": 3, "joueuse": "B", "examen": "Bilan sanguin", "statut": "À prescrire"}])
+        self.assertEqual(M.examens_en_attente(ex)["id"].tolist(), [1, 3])
+        self.assertEqual(M.examens_en_attente(ex, "A")["examen"].tolist(), ["IRM"])
+        v = pd.DataFrame([
+            {"joueuse": "A", "rdv_date": "2026-12-10", "rdv_heure": "14:30", "rdv_specialiste": "Gynécologue",
+             "rdv_medecin": None, "rdv_adresse": "Clinique"},
+            {"joueuse": "B", "rdv_date": "2026-12-05", "rdv_heure": None, "rdv_specialiste": "Radiologue (imagerie)",
+             "rdv_medecin": None, "rdv_adresse": None},
+            {"joueuse": "C", "rdv_date": "2026-11-01", "rdv_heure": "09:00", "rdv_specialiste": "X",
+             "rdv_medecin": None, "rdv_adresse": None},
+            {"joueuse": "D", "rdv_date": None, "rdv_heure": None, "rdv_specialiste": None,
+             "rdv_medecin": None, "rdv_adresse": None},
+        ])
+        r = M.rdv_a_venir(v, date(2026, 12, 3))
+        self.assertEqual(r["Joueuse"].tolist(), ["B", "A"])
+        self.assertEqual(list(r.columns), ["Joueuse", "Date", "Heure"])  # pas de spécialiste pour le staff
+        self.assertEqual(M.rdv_a_venir(v, date(2026, 12, 3), details=True)["Spécialiste"].tolist()[1], "Gynécologue")
+
 
 if __name__ == "__main__":
     unittest.main()

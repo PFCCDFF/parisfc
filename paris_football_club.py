@@ -1416,7 +1416,7 @@ def medical_rdv_inputs(key_prefix: str, ligne=None):
     if not _coche:
         if _avait_rdv:
             return {"rdv_complementaire": False, "rdv_specialiste": None, "rdv_medecin": None,
-                    "rdv_adresse": None, "rdv_date": None}, None
+                    "rdv_adresse": None, "rdv_date": None, "rdv_heure": None}, None
         return None, None
 
     _spe_init = _val("rdv_specialiste") or ""
@@ -1433,11 +1433,18 @@ def medical_rdv_inputs(key_prefix: str, ligne=None):
                              key=f"{key_prefix}_rdv_spe_libre")
     _medecin = _r2.text_input("Nom du médecin (facultatif)", value=_val("rdv_medecin") or "",
                               key=f"{key_prefix}_rdv_medecin")
-    _adresse = st.text_input("Adresse (facultatif)", value=_val("rdv_adresse") or "",
+    _adresse = st.text_input("Lieu / adresse (facultatif)", value=_val("rdv_adresse") or "",
                              key=f"{key_prefix}_rdv_adresse")
     _date_init = _val("rdv_date")
-    _rdv_date = st.date_input("Date du rdv", value=pd.to_datetime(_date_init).date() if _date_init else None,
-                              format="DD/MM/YYYY", key=f"{key_prefix}_rdv_date")
+    _r3, _r4 = st.columns(2)
+    _rdv_date = _r3.date_input("Date du rdv", value=pd.to_datetime(_date_init).date() if _date_init else None,
+                               format="DD/MM/YYYY", key=f"{key_prefix}_rdv_date")
+    _h_init = _val("rdv_heure")
+    try:
+        _h_init = datetime.strptime(str(_h_init), "%H:%M").time() if _h_init else None
+    except ValueError:
+        _h_init = None
+    _rdv_heure = _r4.time_input("Heure (facultatif)", value=_h_init, step=900, key=f"{key_prefix}_rdv_heure")
 
     _spe = str(_spe or "").strip()
     if not _spe or _spe == "Autre":
@@ -1448,11 +1455,13 @@ def medical_rdv_inputs(key_prefix: str, ligne=None):
         "rdv_medecin": _medecin.strip() or None,
         "rdv_adresse": _adresse.strip() or None,
         "rdv_date": _rdv_date.isoformat() if _rdv_date else None,
+        "rdv_heure": _rdv_heure.strftime("%H:%M") if _rdv_heure else None,
     }, None
 
 
-_MED_RDV_ERREUR = ("Échec de l'enregistrement. Si « Rdv complémentaire » est coché, vérifie que le "
-                   "script sql/2026-11-02_visites_rdv_complementaire.sql a été appliqué dans Supabase.")
+_MED_RDV_ERREUR = ("Échec de l'enregistrement. Si « Rdv complémentaire » est coché, vérifie que les "
+                   "scripts sql/2026-11-02_visites_rdv_complementaire.sql et sql/2026-12-03_examens_rdv.sql "
+                   "ont été appliqués dans Supabase.")
 
 
 def update_visite_medicale(visite_id: int, **fields) -> bool:
@@ -1548,6 +1557,106 @@ def supprimer_pathologie(pathologie_id: int) -> bool:
         return False
 
 
+@st.cache_data(ttl=60)
+def load_antecedents() -> pd.DataFrame:
+    """Antécédents saisis à la main (table antecedents, sql/2026-12-03_antecedents.sql) ;
+    None si la table n'existe pas encore, DataFrame vide si aucun."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return pd.DataFrame()
+    try:
+        rows, debut = [], 0
+        while True:
+            lot = _sb.table("antecedents").select("*").order("id").range(debut, debut + 999).execute().data or []
+            rows += lot
+            if len(lot) < 1000:
+                break
+            debut += 1000
+    except Exception:
+        return None
+    return canon_df(pd.DataFrame(rows), "joueuse")
+
+
+def enregistrer_antecedent(champs: dict, antecedent_id: int = None) -> str:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return "Base de données indisponible."
+    ligne = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in champs.items()}
+    ligne["updated_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+    try:
+        if antecedent_id:
+            _sb.table("antecedents").update(ligne).eq("id", antecedent_id).execute()
+        else:
+            _sb.table("antecedents").insert(ligne).execute()
+        return ""
+    except Exception as e:
+        return str(e)
+    finally:
+        load_antecedents.clear()
+
+
+def supprimer_antecedent(antecedent_id: int) -> bool:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return False
+    try:
+        _sb.table("antecedents").delete().eq("id", antecedent_id).execute()
+        load_antecedents.clear()
+        return True
+    except Exception:
+        return False
+
+
+@st.cache_data(ttl=60)
+def load_examens() -> pd.DataFrame:
+    """Examens prescrits (table examens, sql/2026-12-03_examens_rdv.sql) ; None si la table
+    n'existe pas encore."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return pd.DataFrame()
+    try:
+        rows, debut = [], 0
+        while True:
+            lot = _sb.table("examens").select("*").order("id").range(debut, debut + 999).execute().data or []
+            rows += lot
+            if len(lot) < 1000:
+                break
+            debut += 1000
+    except Exception:
+        return None
+    return canon_df(pd.DataFrame(rows), "joueuse")
+
+
+def enregistrer_examen(champs: dict, examen_id: int = None) -> str:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return "Base de données indisponible."
+    ligne = {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in champs.items()}
+    ligne["updated_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+    try:
+        if examen_id:
+            _sb.table("examens").update(ligne).eq("id", examen_id).execute()
+        else:
+            _sb.table("examens").insert(ligne).execute()
+        return ""
+    except Exception as e:
+        return str(e)
+    finally:
+        load_examens.clear()
+
+
+def supprimer_examen(examen_id: int) -> bool:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return False
+    try:
+        _sb.table("examens").delete().eq("id", examen_id).execute()
+        load_examens.clear()
+        return True
+    except Exception:
+        return False
+
+
 def _med_val(ligne, col):
     if ligne is None:
         return None
@@ -1605,6 +1714,15 @@ def consultation_champs(prefix: str, joueuse: str, date_consult, zone: str, path
     _pv = _med_val(ligne, "poids_kg")
     _poids = st.number_input("Poids (kg) — reporté dans Mesures", min_value=0.0, step=0.1,
                              value=float(_pv) if _pv is not None else None, key=f"{prefix}_poids")
+    # Examens à ajouter (le suivi des examens déjà prescrits se fait dans le Dossier)
+    _ex_sel = st.multiselect("Examens à prescrire" + (" (en plus de ceux déjà enregistrés)" if ligne is not None else ""),
+                             MU.EXAMENS, key=f"{prefix}_examens")
+    _examens = []
+    for _ex in _ex_sel:
+        x1, x2 = st.columns([2, 1])
+        _pr = x1.text_input(f"{_ex} — précision", key=f"{prefix}_ex_pr_{_ex}", placeholder="ex. genou droit, NFS + ferritine…")
+        _stx = x2.selectbox(f"{_ex} — statut", MU.STATUTS_EXAMEN[:-1], key=f"{prefix}_ex_st_{_ex}")
+        _examens.append({"examen": _ex, "precision": _pr.strip() or None, "statut": _stx})
     champs = {
         "pathologie_id": _opts[_choix] if isinstance(_opts[_choix], int) else None,
         "cote": None if _cote == "—" else _cote,
@@ -1613,6 +1731,7 @@ def consultation_champs(prefix: str, joueuse: str, date_consult, zone: str, path
         "date_retour_prevue": _retour.isoformat() if _retour else None,
         "conduite_a_tenir": _cat.strip() or None,
         "poids_kg": _poids,
+        "_examens": _examens or None,  # retiré avant l'écriture de la consultation
     }
     return champs, nouvelle
 
@@ -1622,6 +1741,7 @@ def enregistrer_consultation(base: dict, champs: dict, nouvelle: dict, user_prof
     """Crée la pathologie éventuelle, puis la consultation (ou la met à jour) ; reporte le poids
     dans Mesures à la création. Retourne "" si tout est enregistré, sinon le message d'erreur."""
     champs = dict(champs)
+    _examens = champs.pop("_examens", None) or []
     if nouvelle is not None:
         if not nouvelle.get("libelle"):
             return "Donne un intitulé à la nouvelle pathologie."
@@ -1636,15 +1756,22 @@ def enregistrer_consultation(base: dict, champs: dict, nouvelle: dict, user_prof
     try:
         if visite_id:
             _sb.table("visites_medicales").update(ligne).eq("id", visite_id).execute()
+            vid = visite_id
         else:
-            _sb.table("visites_medicales").insert(ligne).execute()
+            res = _sb.table("visites_medicales").insert(ligne).execute()
+            vid = int(res.data[0]["id"]) if res.data else None
             if champs.get("poids_kg"):
                 insert_mesure_corporelle(base["joueuse"], base["date"], champs["poids_kg"], None)
     except Exception as e:
-        return (f"Échec de l'enregistrement : {e}. Vérifier que sql/2026-12-03_dossier_medical.sql "
-                "a été appliqué dans Supabase.")
+        return (f"Échec de l'enregistrement : {e}. Vérifier que les scripts sql/2026-12-03_dossier_medical.sql "
+                "et sql/2026-12-03_examens_rdv.sql ont été appliqués dans Supabase.")
     finally:
         _medical_invalidate()
+    _j = base.get("joueuse")
+    for ex in _examens:
+        err = enregistrer_examen({**ex, "visite_id": vid, "joueuse": _j, "cree_par": str(user_profile)})
+        if err:
+            return f"Consultation enregistrée, mais examen « {ex['examen']} » non enregistré : {err}"
     return ""
 
 
@@ -1655,12 +1782,13 @@ def _etat_badge(etat: str) -> str:
             f"font-weight:700;font-size:12.5px'>{_esc(etat)}</span>")
 
 
-def render_etat_effectif(visites: pd.DataFrame, pathos: pd.DataFrame, roster: list) -> None:
+def render_etat_effectif(visites: pd.DataFrame, pathos: pd.DataFrame, roster: list, niveau: str = "staff") -> None:
     """Résumé partageable avec tout le staff : état, localisation, côté, retour prévu (sans le
     contenu des consultations)."""
     import medical_utils as MU
     st.caption("Résumé partagé avec tout le staff : état de la joueuse, localisation, côté et date de retour "
                "prévue. Le contenu des consultations reste réservé au staff médical.")
+    _render_rdv_examens(visites, niveau)
     r = MU.resume_staff(visites, pathos, roster)
     _dispo = len(roster) - len(r)
     c1, c2, c3 = st.columns(3)
@@ -1684,6 +1812,34 @@ def render_etat_effectif(visites: pd.DataFrame, pathos: pd.DataFrame, roster: li
                   f"<td>{_esc(x.Côté)}</td><td>{_ret}</td><td>{_dep}</td></tr>")
     _h.append("</table>")
     st.markdown("".join(_h), unsafe_allow_html=True)
+
+
+def _render_rdv_examens(visites: pd.DataFrame, niveau: str) -> None:
+    """RDV médicaux à venir (staff : joueuse, date, heure ; staff médical : + spécialiste, lieu)
+    et, pour le staff médical, examens en attente de toutes les joueuses."""
+    import medical_utils as MU
+    _medical = niveau in (MU.MEDECIN, MU.KINE)
+    _rdv = MU.rdv_a_venir(visites, details=_medical)
+    _ex = load_examens() if _medical else None
+    _att = MU.examens_en_attente(_ex) if _ex is not None else pd.DataFrame()
+    c1, c2 = st.columns(2) if _medical else (st.container(), None)
+    with c1:
+        st.markdown(f"**📌 RDV médicaux à venir** ({len(_rdv)})")
+        if _rdv.empty:
+            st.caption("Aucun.")
+        else:
+            _jours = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."]
+            _rdv = _rdv.assign(Date=[f"{_jours[d.weekday()]} {d:%d/%m/%Y}" for d in pd.to_datetime(_rdv["Date"])])
+            st.dataframe(_rdv, hide_index=True, width="stretch")
+    if c2 is not None:
+        with c2:
+            st.markdown(f"**🧪 Examens en attente** ({len(_att)})")
+            if _att.empty:
+                st.caption("Aucun.")
+            else:
+                st.dataframe(pd.DataFrame({"Joueuse": _att["joueuse"], "Examen": _att["examen"],
+                                           "Précision": _att.get("precision"), "Statut": _att["statut"]}),
+                             hide_index=True, width="stretch")
 
 
 def render_dossier_medical(niveau: str, user_profile: str, visites: pd.DataFrame, kine: pd.DataFrame,
@@ -1766,9 +1922,10 @@ def render_dossier_medical(niveau: str, user_profile: str, visites: pd.DataFrame
             _arret = k5.number_input("Durée de l'arrêt complet (jours)", min_value=0, value=0, step=1, key="dos_c_arret")
             _com = st.text_area("Commentaire", key="dos_c_com")
             _ch, _nv = consultation_champs("dos_c", j, _d, _zone, pathos)
+            _rdv, _rdv_err = medical_rdv_inputs("dos_c")
             if st.button("➕ Enregistrer la consultation", type="primary", key="dos_c_save"):
-                err = enregistrer_consultation(
-                    {"joueuse": j, "date": _d.isoformat(), "professionnel": _pro, "type_soin": _soin,
+                err = _rdv_err or enregistrer_consultation(
+                    {**(_rdv or {}), "joueuse": j, "date": _d.isoformat(), "professionnel": _pro, "type_soin": _soin,
                      "partie_corps": _zone, "duree_arret_jours": int(_arret), "commentaire": _com.strip() or None},
                     _ch, _nv, user_profile)
                 if err:
@@ -1777,15 +1934,88 @@ def render_dossier_medical(niveau: str, user_profile: str, visites: pd.DataFrame
                     st.success("Consultation enregistrée.")
                     st.rerun()
 
-    # ── Antécédents traumatiques ──────────────────────────────────────────
-    st.markdown("#### Antécédents traumatiques")
-    _at = MU.antecedents_traumatiques(pathos, j)
-    if _at.empty:
-        st.caption("Aucun (les pathologies traumatiques s'y ajoutent automatiquement ; les atraumatiques, "
-                   "comme les viroses, n'y figurent pas).")
+    # ── Examens ───────────────────────────────────────────────────────────
+    st.markdown("#### Examens")
+    _ex_all = load_examens()
+    if _ex_all is None:
+        st.warning("Examens : lancer `sql/2026-12-03_examens_rdv.sql` dans le SQL Editor de Supabase.")
     else:
-        st.markdown("".join(f"<div style='font-size:14px;margin-bottom:4px'>• {_esc(MU.libelle_pathologie(r))}</div>"
-                            for _, r in _at.iterrows()), unsafe_allow_html=True)
+        _exj = _ex_all[_ex_all["joueuse"] == j] if not _ex_all.empty else pd.DataFrame()
+        _voir_clos = st.checkbox("Afficher aussi les examens terminés (résultats reçus)", key="dos_ex_clos")
+        _exv = _exj if _voir_clos else MU.examens_en_attente(_exj)
+        if _exv is None or _exv.empty:
+            st.caption("Aucun examen en attente." if not _voir_clos else "Aucun examen.")
+        else:
+            for _, x in _exv.sort_values("id", ascending=False).iterrows():
+                xid = int(x["id"])
+                _lib = f"**{_esc(x['examen'])}**" + (f" — {_esc(x['precision'])}" if _med_val(x, "precision") else "")
+                if medecin:
+                    e1, e2, e3, e4 = st.columns([3, 2, 2, 1])
+                    e1.markdown(_lib)
+                    _sx = e2.selectbox("Statut", MU.STATUTS_EXAMEN, label_visibility="collapsed",
+                                       index=MU.STATUTS_EXAMEN.index(x["statut"]) if x["statut"] in MU.STATUTS_EXAMEN else 0,
+                                       key=f"ex_st_{xid}")
+                    _dx = e3.date_input("Date", value=pd.to_datetime(x["date_examen"]).date() if _med_val(x, "date_examen") else None,
+                                        format="DD/MM/YYYY", label_visibility="collapsed", key=f"ex_dt_{xid}")
+                    _avant = (x["statut"], pd.to_datetime(x["date_examen"]).date() if _med_val(x, "date_examen") else None)
+                    if (_sx, _dx) != _avant:
+                        err = enregistrer_examen({"statut": _sx, "date_examen": _dx}, xid)
+                        st.error(err) if err else st.rerun()
+                    if e4.button("🗑️", key=f"ex_del_{xid}", help="Supprimer l'examen"):
+                        st.rerun() if supprimer_examen(xid) else st.error("Suppression impossible.")
+                else:
+                    _dt = f" · {pd.to_datetime(x['date_examen']):%d/%m/%Y}" if _med_val(x, "date_examen") else ""
+                    st.markdown(f"{_lib} · {_esc(x['statut'])}{_dt}")
+
+    # ── Antécédents ───────────────────────────────────────────────────────
+    st.markdown("#### Antécédents")
+    _man = load_antecedents()
+    if _man is None:
+        st.warning("Antécédents médicaux et chirurgicaux : lancer `sql/2026-12-03_antecedents.sql` dans le SQL "
+                   "Editor de Supabase. En attendant, seuls les antécédents traumatiques (pathologies) s'affichent.")
+        _man = pd.DataFrame()
+    _pert = st.segmented_control("Pertinence affichée", ["Toutes", "Modérée et majeure", "Majeure"],
+                                 default="Toutes", key="dos_ant_pert") or "Toutes"
+    _seuil = {"Toutes": "Mineure", "Modérée et majeure": "Modérée", "Majeure": "Majeure"}[_pert]
+    _ant = MU.antecedents_joueuse(_man, pathos, j, _seuil)
+    _ICONE_PERT = {"Majeure": "🔴", "Modérée": "🟠", "Mineure": "⚪"}
+    for _typ in MU.TYPES_ANTECEDENT:
+        _a = _ant[_ant["Type"] == _typ]
+        st.markdown(f"<div style='font-weight:700;margin-top:6px'>{_typ}s</div>" if _typ != "Médical" else
+                    "<div style='font-weight:700;margin-top:6px'>Médicaux</div>", unsafe_allow_html=True)
+        if _a.empty:
+            st.caption("Aucun." + (" Les pathologies traumatiques du dossier s'y ajoutent automatiquement "
+                                   "(pas les atraumatiques, comme les viroses)." if _typ == "Traumatique" else ""))
+            continue
+        for _, r in _a.iterrows():
+            _dt = f" · {pd.Timestamp(r['Date']):%Y}" if pd.notna(r["Date"]) and r["Date"] else ""
+            _ic = _ICONE_PERT.get(r["Pertinence"], "🩹") + " "
+            _src = " <span style='color:#9FB8D8;font-size:12px'>(pathologie du dossier)</span>" if r["Source"] == "Pathologie" else ""
+            _com = (f"<div style='margin-left:22px;font-size:12.5px;color:#9FB8D8'>{_esc(r['Commentaire'])}</div>"
+                    if pd.notna(r["Commentaire"]) and r["Commentaire"] else "")
+            c1, c2 = st.columns([12, 1]) if (medecin and r["Source"] == "Saisie") else (st.container(), None)
+            c1.markdown(f"<div style='font-size:14px'>{_ic}{_esc(r['Libellé'])}{_dt}{_src}</div>{_com}",
+                        unsafe_allow_html=True)
+            if c2 is not None and c2.button("🗑️", key=f"ant_del_{r['id']}", help="Supprimer cet antécédent"):
+                st.rerun() if supprimer_antecedent(int(r["id"])) else st.error("Suppression impossible.")
+    if medecin and load_antecedents() is not None:
+        with st.expander("➕ Ajouter un antécédent"):
+            with st.form("dos_ant_form", clear_on_submit=True):
+                a1, a2, a3 = st.columns(3)
+                _t = a1.selectbox("Type", MU.TYPES_ANTECEDENT)
+                _p = a2.selectbox("Pertinence", MU.PERTINENCES, index=1)
+                _an = a3.number_input("Année (facultatif)", min_value=1990, max_value=date.today().year,
+                                      value=None, step=1)
+                _l = st.text_input("Antécédent", placeholder="ex. Asthme d'effort, ligamentoplastie LCA genou droit…")
+                _c = st.text_input("Commentaire (facultatif)")
+                if st.form_submit_button("Ajouter"):
+                    if not _l.strip():
+                        st.error("Indique l'antécédent.")
+                    else:
+                        err = enregistrer_antecedent({"joueuse": j, "type": _t, "libelle": _l.strip(), "pertinence": _p,
+                                                      "date_evt": date(int(_an), 1, 1) if _an else None,
+                                                      "commentaire": _c.strip() or None, "cree_par": str(user_profile)})
+                        st.error(err) if err else st.rerun()
 
     # ── Historique des consultations ──────────────────────────────────────
     st.markdown("#### Consultations")
@@ -19004,7 +19234,7 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                     ["📅 Calendrier", "🗂️ Dossier", "🩺 État de l'effectif", "📏 Mesures", "📊 Bilan"])
 
             with _med_tab_etat:
-                render_etat_effectif(_med_df, _med_pathos, _med_get_roster())
+                render_etat_effectif(_med_df, _med_pathos, _med_get_roster(), _med_niveau)
 
             if _med_tab_dossier is not None:
                 with _med_tab_dossier:
@@ -19014,6 +19244,9 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
             if _med_tab_cal is not None:
                 with _med_tab_cal:
                     _med_dates = medical_visit_dates(_med_df) | medical_visit_dates(_med_kine_df)
+                    # Jours de RDV complémentaires (📌), affichés sur le calendrier partagé du staff médical
+                    _med_rdv_dates = (set(pd.to_datetime(_med_df["rdv_date"].dropna(), errors="coerce").dropna().dt.date)
+                                      if not _med_df.empty and "rdv_date" in _med_df.columns else set())
                     _med_today = date.today()
 
                     if "_med_cal_year" not in st.session_state:
@@ -19075,7 +19308,8 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                                 _has_data = _md_date in _med_dates
                                 _is_sel = st.session_state.get("_med_dialog_date") == _md_date
                                 if st.button(
-                                    f"{'🩺 ' if _has_data else ''}{_mday}", key=f"med_day_{_md_date.isoformat()}",
+                                    f"{'📌' if _md_date in _med_rdv_dates else ''}{'🩺 ' if _has_data else (' ' if _md_date in _med_rdv_dates else '')}{_mday}",
+                                    key=f"med_day_{_md_date.isoformat()}",
                                     type="primary" if _is_sel else "secondary",
                                     width="stretch",
                                 ):
@@ -19085,7 +19319,7 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                                     st.session_state["_med_dialog_date"] = _md_date
                                     st.session_state["_active_dialog_id"] = "medical"
 
-                    st.caption("🩺 Jour avec visite(s) médicale(s) ou séance(s) de kiné — clique sur une date pour "
+                    st.caption("🩺 Jour avec visite(s) médicale(s) ou séance(s) de kiné · 📌 RDV prévu — clique sur une date pour "
                                "saisir/consulter (professionnel « Kiné » : trame du classeur de suivi kiné).")
                     with st.expander("📥 Importer le classeur de suivi kiné (historique des séances)"):
                         render_kine_import(_med_kine_df, user_profile)
@@ -19174,6 +19408,20 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
                                                      "Échec de l'enregistrement (Supabase indisponible ?).")
 
                             st.divider()
+                            _rdv_j = (_med_df[pd.to_datetime(_med_df["rdv_date"], errors="coerce").dt.date == _med_dialog_date]
+                                      if not _med_df.empty and "rdv_date" in _med_df.columns else pd.DataFrame())
+                            if not _rdv_j.empty:
+                                st.markdown("#### 📌 RDV prévus ce jour")
+                                for _, _rr in _rdv_j.sort_values("rdv_heure" if "rdv_heure" in _rdv_j.columns else "id").iterrows():
+                                    _hh = _med_val(_rr, "rdv_heure")
+                                    st.markdown(f"**{_esc(_rr['joueuse'])}**" + (f" · {_esc(_hh)}" if _hh else "")
+                                                + f" · {_esc(_med_val(_rr, 'rdv_specialiste') or '')}"
+                                                + (f" · {_esc(_rr['rdv_medecin'])}" if _med_val(_rr, "rdv_medecin") else "")
+                                                + (f" · {_esc(_rr['rdv_adresse'])}" if _med_val(_rr, "rdv_adresse") else "")
+                                                + f" <span style='color:#9FB8D8;font-size:12px'>(prévu le "
+                                                  f"{pd.to_datetime(_rr['date']):%d/%m} lors de la visite)</span>",
+                                                unsafe_allow_html=True)
+                                st.divider()
                             st.markdown("#### Visites déjà enregistrées ce jour")
                             _med_day_visits = medical_visits_for_date(_med_df, _med_dialog_date)
                             if _med_day_visits.empty:
