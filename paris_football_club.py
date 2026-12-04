@@ -1900,6 +1900,294 @@ def render_alertes_kine(kine: pd.DataFrame) -> None:
                 st.rerun() if traiter_alerte_kine(int(r["id"])) else st.error("Mise à jour impossible.")
 
 
+# ══════════════════════════════════════════════════════
+# MÉDICAL → 🥗 NUTRITION (nutrition_utils.py, sql/2026-12-04_nutrition.sql)
+# ══════════════════════════════════════════════════════
+@st.cache_data(ttl=60)
+def load_nutrition():
+    """Paramètres modifiés, réglages individuels et pesées (tables nutrition_*). None si les
+    tables n'existent pas encore (script SQL non appliqué)."""
+    _sb = get_supabase_client()
+    if _sb is None:
+        return None
+    try:
+        _par = _sb.table("nutrition_parametres").select("*").execute().data or []
+        _ind = canon_df(pd.DataFrame(_sb.table("nutrition_joueuse").select("*").execute().data or []), "joueuse")
+        rows, debut = [], 0
+        while True:
+            lot = (_sb.table("nutrition_pesees").select("*").order("date")
+                   .range(debut, debut + 999).execute().data or [])
+            rows += lot
+            if len(lot) < 1000:
+                break
+            debut += 1000
+    except Exception:
+        return None
+    _pes = canon_df(pd.DataFrame(rows), "joueuse")
+    if not _pes.empty:
+        _pes["date"] = pd.to_datetime(_pes["date"]).dt.date
+    return {"parametres": {r["cle"]: r["valeur"] for r in _par},
+            "joueuses": {r["joueuse"]: r for r in (_ind.to_dict("records") if not _ind.empty else [])},
+            "pesees": _pes}
+
+
+def _nutrition_ecrire(action) -> bool:
+    _sb = get_supabase_client()
+    if _sb is None:
+        return False
+    try:
+        action(_sb)
+    except Exception as e:
+        _warn(f"Nutrition : enregistrement impossible → {e}")
+        return False
+    load_nutrition.clear()
+    return True
+
+
+def _nutrition_age(joueuse: str):
+    import nutrition_utils as N
+    _ddn = (load_fiches_joueuses().get(joueuse) or {}).get("ddn") or get_player_demographics(joueuse).get("ddn")
+    return N.age(_ddn)
+
+
+def _fmt(v, nd=0, suffixe=""):
+    return "—" if v is None or (isinstance(v, float) and pd.isna(v)) else f"{v:,.{nd}f}{suffixe}".replace(",", " ")
+
+
+def render_nutrition(niveau: str, user_profile: str, roster: list) -> None:
+    """Besoins quotidiens, plan de jour de match et pesées, paramètres (médecin), repères.
+    Visible par tout le staff ; paramètres et prescriptions (créatine, caféine, réglages
+    individuels) réservés au médecin."""
+    import medical_utils as MU
+    import nutrition_utils as N
+    _medecin = niveau == MU.MEDECIN
+    _data = load_nutrition()
+    if _data is None:
+        st.warning("Tables de nutrition absentes : appliquer `sql/2026-12-04_nutrition.sql` dans Supabase. "
+                   "Les calculs ci-dessous utilisent les valeurs par défaut du classeur.")
+        _data = {"parametres": {}, "joueuses": {}, "pesees": pd.DataFrame()}
+    p = N.parametres(_data["parametres"])
+    _ind = _data["joueuses"]
+    _mes = load_mesures_corporelles()
+    if not roster:
+        st.info("Aucune joueuse dans l'effectif.")
+        return
+    _poids = {j: N.dernier_poids(_mes, j) for j in roster}
+    _ages = {j: _nutrition_age(j) for j in roster}
+    st.caption("Outil d'aide, d'après le classeur du médecin et les consensus UEFA 2021 et CIO 2018 (onglet Repères) : "
+               "ne remplace pas l'avis d'un diététicien-nutritionniste du sport. Poids = dernière pesée de "
+               "Médical → 📏 Mesures.")
+
+    _onglets = ["📋 Besoins quotidiens", "⚽ Jour de match"] + (["⚙️ Paramètres"] if _medecin else []) + ["📚 Repères"]
+    _tabs = dict(zip(_onglets, st.tabs(_onglets)))
+
+    # ── Besoins quotidiens ─────────────────────────────────────────────────
+    with _tabs["📋 Besoins quotidiens"]:
+        _tj = st.radio("Type de journée", list(N.TYPES_JOUR), horizontal=True, key="nutri_type_jour",
+                       format_func=lambda k: N.TYPES_JOUR[k][0])
+        _lib, _gmin, _gmax, _, _prec = N.TYPES_JOUR[_tj]
+        st.caption(f"Glucides : {_fmt(p[N.CLE_CIBLE.format(_tj)], 1)} g/kg (repère UEFA {_gmin}–{_gmax} g/kg). {_prec}")
+        _lignes, _sans_poids = [], []
+        for j in roster:
+            _pk, _pd = _poids[j]
+            if _pk is None:
+                _sans_poids.append(j)
+            b = N.besoins_jour(_pk, _tj, p, _ind.get(j))
+            _lignes.append({
+                "Joueuse": j, "Âge": _ages[j], "Poids (kg)": _pk,
+                "Pesée du": _pd.strftime("%d/%m/%Y") if _pd else "",
+                "Glucides (g/kg)": b["glucides_gkg"], "Glucides (g/j)": b["glucides_g"],
+                "Protéines (g/j)": b["proteines_g"], "Portions de 25 g": b["portions_prot"],
+                "Protéines par prise (g)": b["prot_par_prise_g"],
+                "Créatine (g/j)": b["creatine_g"] or None,
+                "Énergie gluc.+prot. (kcal/j)": b["energie_kcal"],
+                "Réglage individuel": "✓" if (b["glucides_individuel"] or b["proteines_individuel"]) else "",
+            })
+        _df = pd.DataFrame(_lignes)
+        _avec = _df[_df["Poids (kg)"].notna()]
+        st.dataframe(_df, hide_index=True, width="stretch", column_config={
+            "Âge": st.column_config.NumberColumn(format="%d"),
+            "Poids (kg)": st.column_config.NumberColumn(format="%.1f"),
+            "Glucides (g/kg)": st.column_config.NumberColumn(format="%.1f"),
+            "Glucides (g/j)": st.column_config.NumberColumn(format="%.0f"),
+            "Protéines (g/j)": st.column_config.NumberColumn(format="%.0f"),
+            "Portions de 25 g": st.column_config.NumberColumn(format="%.1f"),
+            "Protéines par prise (g)": st.column_config.NumberColumn(format="%.0f"),
+            "Créatine (g/j)": st.column_config.NumberColumn(format="%.0f"),
+            "Énergie gluc.+prot. (kcal/j)": st.column_config.NumberColumn(format="%.0f"),
+        })
+        if not _avec.empty:
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Joueuses avec un poids", f"{len(_avec)} / {len(_df)}")
+            c2.metric("Glucides équipe (g/j)", _fmt(_avec["Glucides (g/j)"].sum()))
+            c3.metric("Protéines équipe (g/j)", _fmt(_avec["Protéines (g/j)"].sum()))
+            c4.metric("Énergie moyenne (kcal/j)", _fmt(_avec["Énergie gluc.+prot. (kcal/j)"].mean()))
+        if _sans_poids:
+            st.caption(f"Sans poids enregistré ({len(_sans_poids)}) : {', '.join(_sans_poids)} — à peser dans 📏 Mesures.")
+        st.caption("L'énergie ne compte que les glucides et protéines (4 kcal/g) ; les lipides (UEFA juniors : "
+                   "25–35 % de l'apport) ne sont pas inclus. Protéines par prise : UEFA ~0,3–0,4 g/kg par repas.")
+
+        if _medecin:
+            st.divider()
+            st.markdown("#### 🩺 Réglages individuels et compléments (médecin)")
+            _j = st.selectbox("Joueuse", roster, key="nutri_ind_joueuse")
+            _r = _ind.get(_j) or {}
+            _a = _ages[_j]
+            st.caption(f"Âge : {_a if _a is not None else 'inconnu'} · poids : {_fmt(_poids[_j][0], 1, ' kg')}. "
+                       "Champs vides = valeurs des paramètres (glucides : cible du type de journée).")
+
+            def _v(cle):
+                x = _r.get(cle)
+                return None if x is None or (isinstance(x, float) and pd.isna(x)) else float(x)
+
+            # Pas de st.form : l'avertissement « moins de 18 ans » doit s'afficher dès qu'on coche.
+            with st.container(border=True):
+                _k = f"nutri_ind_{_j}"
+                f1, f2 = st.columns(2)
+                _g = f1.number_input("Glucides ajustés (g/kg/j)", min_value=0.0, max_value=15.0, step=0.5,
+                                     value=_v("glucides_gkg"), key=f"{_k}_g",
+                                     help="Remplace la cible du type de journée, tous les jours.")
+                _pr = f2.number_input("Protéines ajustées (g/kg/j)", min_value=0.0, max_value=4.0, step=0.1,
+                                      value=_v("proteines_gkg"), key=f"{_k}_p")
+                f3, f4 = st.columns(2)
+                _cr = f3.checkbox(f"Créatine prescrite ({_fmt(p['creatine_g'])} g/j)", value=bool(_r.get("creatine")),
+                                  key=f"{_k}_cr")
+                _ca = f4.checkbox(f"Caféine avant match prescrite ({_fmt(p['cafeine_mgkg'], 1)} mg/kg)",
+                                  value=bool(_r.get("cafeine")), key=f"{_k}_ca")
+                _com = st.text_input("Commentaire (facultatif)", value=_r.get("commentaire") or "", key=f"{_k}_com")
+                if (_cr or _ca) and N.alerte_complement(_a):
+                    st.warning(N.alerte_complement(_a))
+                if st.button("💾 Enregistrer", type="primary", key=f"{_k}_save"):
+                    _ligne = {"joueuse": _j, "glucides_gkg": _g, "proteines_gkg": _pr, "creatine": _cr,
+                              "cafeine": _ca, "commentaire": _com.strip() or None,
+                              "modifie_par": str(user_profile), "updated_at": datetime.now(timezone.utc).isoformat()}
+                    if _nutrition_ecrire(lambda sb: sb.table("nutrition_joueuse").upsert(
+                            _ligne, on_conflict="joueuse").execute()):
+                        st.success(f"Réglages enregistrés pour {_j}.")
+                        st.rerun()
+                    else:
+                        st.error("Échec de l'enregistrement (script SQL appliqué ?).")
+
+    # ── Jour de match ──────────────────────────────────────────────────────
+    with _tabs["⚽ Jour de match"]:
+        c1, c2 = st.columns([1, 2])
+        _dm = c1.date_input("Date du match", value=date.today(), format="DD/MM/YYYY", key="nutri_match_date")
+        _soir = c2.toggle("Match le soir", key="nutri_match_soir",
+                          help="Alerte caféine (sommeil) pour les joueuses à qui elle est prescrite.")
+        st.caption(f"Repas {_fmt(p['delai_repas_h'])} h avant le coup d'envoi (glucides, sans fibres) · boisson "
+                   f"{_fmt(p['hydra_pre_mlkg'])} mL/kg dans les 2–4 h avant · {_fmt(p['nb_gels'])} gel(s) de "
+                   f"{_fmt(p['gluc_gel_g'])} g (fin d'échauffement + mi-temps, avec boisson d'effort) · une gorgée "
+                   f"toutes les 20 min · après : {_fmt(p['recup_gkgh'], 1)} g/kg/h de glucides pendant 4 h, "
+                   "fromage blanc avant de dormir.")
+        if N.plan_match(60, p)["gel_sous_uefa"]:
+            st.info(f"Gels de {_fmt(p['gluc_gel_g'])} g : l'UEFA recommande ~30–60 g de glucides en fin d'échauffement "
+                    "et à la mi-temps — compléter avec la boisson d'effort (et vérifier l'étiquette du gel).")
+        _plan = []
+        for j in roster:
+            m = N.plan_match(_poids[j][0], p, _ind.get(j), _soir)
+            _plan.append({"Joueuse": j, "Poids (kg)": _poids[j][0], "Repas pré-match : glucides (g)": m["repas_pre_g"],
+                          "Boisson avant (mL)": m["hydra_pre_ml"],
+                          "Caféine (mg)": m["cafeine_mg"] if m["cafeine_prescrite"] else None,
+                          "Alerte caféine": m["alerte_cafeine"], "Glucides des gels (g)": m["gels_g"],
+                          "Récupération : glucides (g/h, 4 h)": m["recup_g_h"]})
+        st.dataframe(pd.DataFrame(_plan), hide_index=True, width="stretch", column_config={
+            c: st.column_config.NumberColumn(format="%.0f") for c in
+            ["Repas pré-match : glucides (g)", "Boisson avant (mL)", "Caféine (mg)", "Glucides des gels (g)",
+             "Récupération : glucides (g/h, 4 h)"]} | {"Poids (kg)": st.column_config.NumberColumn(format="%.1f")})
+
+        st.markdown("#### ⚖️ Pesées avant / après")
+        _pes = _data["pesees"]
+        _jour = _pes[_pes["date"] == _dm] if not _pes.empty else pd.DataFrame()
+        _exist = {r["joueuse"]: r for r in (_jour.to_dict("records") if not _jour.empty else [])}
+
+        def _pv(j, c):
+            x = (_exist.get(j) or {}).get(c)
+            return None if x is None or (isinstance(x, float) and pd.isna(x)) else float(x)
+
+        _saisie = pd.DataFrame({"Joueuse": roster,
+                                "Poids avant (kg)": [_pv(j, "poids_avant") for j in roster],
+                                "Poids après (kg)": [_pv(j, "poids_apres") for j in roster]})
+        _ed = st.data_editor(_saisie, hide_index=True, width="stretch", key=f"nutri_pesees_{_dm.isoformat()}",
+                             disabled=["Joueuse"], column_config={
+                                 "Poids avant (kg)": st.column_config.NumberColumn(min_value=30.0, max_value=130.0, step=0.1, format="%.1f"),
+                                 "Poids après (kg)": st.column_config.NumberColumn(min_value=30.0, max_value=130.0, step=0.1, format="%.1f")})
+        _res = []
+        for _, r in _ed.iterrows():
+            x = N.pesee(r["Poids avant (kg)"], r["Poids après (kg)"], p)
+            if x["perte_kg"] is not None:
+                _res.append({"Joueuse": r["Joueuse"], "Perte (kg)": x["perte_kg"], "Perte (% du poids)": x["perte_pct"],
+                             "Boisson d'effort à donner (L)": x["boisson_l"], "Contrôle": x["controle"]})
+        if _res:
+            st.dataframe(pd.DataFrame(_res), hide_index=True, width="stretch", column_config={
+                "Perte (kg)": st.column_config.NumberColumn(format="%.1f"),
+                "Perte (% du poids)": st.column_config.NumberColumn(format="%.1f %%"),
+                "Boisson d'effort à donner (L)": st.column_config.NumberColumn(format="%.2f")})
+            st.caption(f"Boisson = perte × {_fmt(p['rehydrat_lkg'], 1)} L/kg, avec un repas glucidique et salé. "
+                       f"Alerte à partir de {_fmt(p['seuil_perte_pct'], 1)} % du poids (UEFA : éviter > 2–3 %).")
+        if st.button("💾 Enregistrer les pesées", type="primary", key=f"nutri_pesees_save_{_dm.isoformat()}"):
+            _a_ecrire, _a_effacer = [], []
+            for _, r in _ed.iterrows():
+                av, ap = N._num(r["Poids avant (kg)"]), N._num(r["Poids après (kg)"])
+                if av is None and ap is None:
+                    if r["Joueuse"] in _exist:
+                        _a_effacer.append(r["Joueuse"])
+                    continue
+                _a_ecrire.append({"joueuse": r["Joueuse"], "date": _dm.isoformat(), "poids_avant": av,
+                                  "poids_apres": ap, "saisi_par": str(user_profile),
+                                  "updated_at": datetime.now(timezone.utc).isoformat()})
+
+            def _ecrire(sb):
+                if _a_ecrire:
+                    sb.table("nutrition_pesees").upsert(_a_ecrire, on_conflict="joueuse,date").execute()
+                if _a_effacer:
+                    sb.table("nutrition_pesees").delete().eq("date", _dm.isoformat()).in_("joueuse", _a_effacer).execute()
+            if not _a_ecrire and not _a_effacer:
+                st.info("Aucune pesée à enregistrer.")
+            elif _nutrition_ecrire(_ecrire):
+                st.success(f"Pesées du {_dm:%d/%m/%Y} enregistrées ({len(_a_ecrire)} joueuse(s)).")
+                st.rerun()
+            else:
+                st.error("Échec de l'enregistrement (script SQL appliqué ?).")
+
+    # ── Paramètres (médecin) ───────────────────────────────────────────────
+    if "⚙️ Paramètres" in _tabs:
+        with _tabs["⚙️ Paramètres"]:
+            st.caption("Valeurs utilisées par tous les calculs. Une valeur remise au défaut du classeur reste enregistrée.")
+            _defs = N.parametres_defaut()
+            with st.form("nutri_parametres"):
+                _nouv = {}
+                st.markdown("**Glucides selon le type de journée (g/kg/j)**")
+                cols = st.columns(3)
+                for i, (k, (lib, gmin, gmax, _, prec)) in enumerate(N.TYPES_JOUR.items()):
+                    cle = N.CLE_CIBLE.format(k)
+                    _nouv[cle] = cols[i % 3].number_input(f"{lib} (UEFA {gmin}–{gmax})", min_value=0.0, max_value=15.0,
+                                                          step=0.5, value=float(p[cle]), help=prec, key=f"nutri_p_{cle}")
+                st.markdown("**Besoins quotidiens et jour de match**")
+                cols = st.columns(3)
+                for i, (cle, (_, unite, lib, com)) in enumerate(N.PARAMETRES.items()):
+                    _nouv[cle] = cols[i % 3].number_input(f"{lib} ({unite})", min_value=0.0, value=float(p[cle]),
+                                                          step=0.1 if float(_defs[cle]) % 1 else 1.0, help=com,
+                                                          key=f"nutri_p_{cle}")
+                if st.form_submit_button("💾 Enregistrer les paramètres", type="primary"):
+                    _mod = [{"cle": k, "valeur": v, "modifie_par": str(user_profile),
+                             "updated_at": datetime.now(timezone.utc).isoformat()}
+                            for k, v in _nouv.items() if v is not None and float(v) != float(p[k])]
+                    if not _mod:
+                        st.info("Aucun paramètre modifié.")
+                    elif _nutrition_ecrire(lambda sb: sb.table("nutrition_parametres").upsert(
+                            _mod, on_conflict="cle").execute()):
+                        st.success(f"{len(_mod)} paramètre(s) enregistré(s).")
+                        st.rerun()
+                    else:
+                        st.error("Échec de l'enregistrement (script SQL appliqué ?).")
+
+    # ── Repères ────────────────────────────────────────────────────────────
+    with _tabs["📚 Repères"]:
+        st.dataframe(pd.DataFrame(N.REPERES, columns=["Thème", "Sujet", "Recommandation"]),
+                     hide_index=True, width="stretch")
+        st.markdown("**Sources**\n" + "\n".join(f"- {s}" for s in N.SOURCES))
+
+
 def _render_rdv_examens(visites: pd.DataFrame, niveau: str) -> None:
     """RDV médicaux à venir (staff : joueuse, date, heure ; staff médical : + spécialiste, lieu)
     et, pour le staff médical, examens en attente de toutes les joueuses."""
@@ -19563,11 +19851,15 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
             if _med_niveau == _MU.MEDECIN:
                 render_alertes_kine(_med_kine_df)
             if _med_niveau == _MU.STAFF:
-                _med_tab_etat, _med_tab_mesures = st.tabs(["🩺 État de l'effectif", "📏 Mesures"])
+                _med_tab_etat, _med_tab_mesures, _med_tab_nutri = st.tabs(
+                    ["🩺 État de l'effectif", "📏 Mesures", "🥗 Nutrition"])
                 _med_tab_cal = _med_tab_dossier = _med_tab_bilan = None
             else:
-                _med_tab_cal, _med_tab_dossier, _med_tab_etat, _med_tab_mesures, _med_tab_bilan = st.tabs(
-                    ["📅 Calendrier", "🗂️ Dossier", "🩺 État de l'effectif", "📏 Mesures", "📊 Bilan"])
+                _med_tab_cal, _med_tab_dossier, _med_tab_etat, _med_tab_mesures, _med_tab_nutri, _med_tab_bilan = st.tabs(
+                    ["📅 Calendrier", "🗂️ Dossier", "🩺 État de l'effectif", "📏 Mesures", "🥗 Nutrition", "📊 Bilan"])
+
+            with _med_tab_nutri:  # tout le staff ; paramètres et prescriptions : médecin
+                render_nutrition(_med_niveau, user_profile, _med_get_roster())
 
             with _med_tab_etat:
                 render_etat_effectif(_med_df, _med_pathos, _med_get_roster(), _med_niveau, _med_kine_df)
