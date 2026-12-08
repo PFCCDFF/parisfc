@@ -17520,6 +17520,59 @@ def render_scores_bepro():
             st.success("Scores enregistrés.")
 
 
+JOURNAL_DEBUT = "2026-09-01"
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def journal_mises_a_jour(_head: str = "") -> list:
+    """Historique des mises à jour de l'app, lu dans Git (le serveur fait « git pull » à chaque
+    push puis redémarre : la liste suit donc chaque modification) : [(date, message)], du plus
+    récent au plus ancien, merges exclus. [] si Git est indisponible."""
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["git", "-c", "safe.directory=*", "log", "--no-merges", f"--since={JOURNAL_DEBUT}",
+             "--date=short", "--format=%ad%x09%s"],
+            cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True, text=True, timeout=10)
+        if out.returncode != 0:
+            return []
+        return [tuple(l.split("\t", 1)) for l in out.stdout.splitlines() if "\t" in l]
+    except Exception:
+        return []
+
+
+def _git_head() -> str:
+    """Identifiant du dernier commit (clé du cache du journal), lu sans lancer Git."""
+    try:
+        racine = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".git")
+        with open(os.path.join(racine, "HEAD"), encoding="utf-8") as f:
+            ref = f.read().strip()
+        if ref.startswith("ref:"):
+            chemin = os.path.join(racine, ref[4:].strip())
+            if os.path.exists(chemin):
+                with open(chemin, encoding="utf-8") as f:
+                    return f.read().strip()
+        return ref
+    except Exception:
+        return ""
+
+
+def render_journal_mises_a_jour(conteneur):
+    """Menu déroulant « 🆕 Mises à jour » de la barre latérale, groupé par jour."""
+    journal = journal_mises_a_jour(_git_head())
+    if not journal:
+        return
+    derniere = pd.Timestamp(journal[0][0])
+    with conteneur.expander(f"🆕 Mises à jour · {derniere:%d/%m}", expanded=False):
+        with st.container(height=420, border=False):
+            jour = None
+            for d, msg in journal:
+                if d != jour:
+                    jour = d
+                    st.markdown(f"**{pd.Timestamp(d):%d/%m/%Y}**")
+                st.caption("• " + msg.replace("*", "\\*").replace("_", "\\_"))
+
+
 def render_sources_matchs():
     """Matchs codés à la fois par l'analyste (Sportscode) et par Bepro : choix du flux de
     données pour le rapport collectif et pour les rapports individuels."""
@@ -18891,6 +18944,10 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
         st.session_state.user_profile = None
         st.session_state["pfc_rubrique"] = None
         st.rerun()
+
+    # Journal des mises à jour (staff uniquement : les messages citent des rubriques réservées)
+    if not player_name:
+        render_journal_mises_a_jour(_sb)
 
     if check_permission(user_profile, "update_data", permissions) or check_permission(user_profile, "all", permissions):
         pass  # Boutons admin déplacés dans l'onglet Gestion → Administration

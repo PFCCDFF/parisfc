@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Vue d'ensemble
 
-App Streamlit pour le centre de formation féminin du Paris FC (suivi GPS, tagging vidéo tactique, médical, présence, recrutement). Tout est en français — noms de variables, textes UI, noms de colonnes, messages de commit — garder le code cohérent avec ça. Le code est concentré dans un seul gros fichier applicatif, avec quelques scripts satellites indépendants qui tournent hors de l'app (cron/systemd) et écrivent dans Supabase.
+App Streamlit pour le centre de formation féminin du Paris FC (suivi GPS, tagging vidéo tactique, médical, présence, recrutement). Tout est en français — noms de variables, textes UI, noms de colonnes, messages de commit — garder le code cohérent avec ça. **Les messages de commit sont affichés au staff** dans la barre latérale (« 🆕 Mises à jour », `journal_mises_a_jour` lit `git log` depuis le 01/09/2026 sur le serveur) : les écrire comme une note de version lisible par un non-développeur (« Rubrique : ce qui change »). Le code est concentré dans un seul gros fichier applicatif, avec quelques scripts satellites indépendants qui tournent hors de l'app (cron/systemd) et écrivent dans Supabase.
 
 - `paris_football_club.py` — l'app Streamlit complète (~15 200 lignes, ~236 fonctions) : UI, parsing des exports (GPS, tactique, référentiels Excel), sync Google Drive, génération de rapports (HTML/PNG/Excel).
 - `parsing_utils.py` — logique de parsing partagée, utilisée par `sync_drive_to_supabase.py` (copie parallèle de fonctions équivalentes dans `paris_football_club.py`, voir piège #2 ci-dessous).
