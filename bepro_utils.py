@@ -93,6 +93,63 @@ def nommer_joueuses_sans_nom(df: pd.DataFrame, date) -> pd.DataFrame:
     return df
 
 
+# ── Corrections saisies dans l'app (Gestion → Import → Corriger le codage Bepro) ──────────
+# data/bepro_corrections.json : {"2026-12-05|paris fc u19 feminines|aas sarcelles u19 feminines":
+#   {"joueuses": {"Nom Bepro": "Vraie joueuse"},                      # tout le match
+#    "evenements": {"1st Half|1234567|Nom Bepro": "Vraie joueuse"}}}  # une action
+# Les clés gardent le nom tel qu'exporté (colonne player_bepro) : une correction reste valable
+# si l'export est réimporté.
+
+def cle_correction(info: dict) -> str:
+    d = info.get("date")
+    return f"{pd.Timestamp(d):%Y-%m-%d}|{_norm(info.get('home'))}|{_norm(info.get('away'))}" if d is not None else ""
+
+
+def cle_evenement(period, time_ms, joueuse_bepro) -> str:
+    try:
+        t = str(int(float(time_ms)))
+    except (TypeError, ValueError):
+        t = str(time_ms)
+    return f"{period}|{t}|{joueuse_bepro}"
+
+
+def charger_corrections(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def enregistrer_corrections(corr: dict, path: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    corr = {k: v for k, v in corr.items() if v.get("joueuses") or v.get("evenements")}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(corr, f, ensure_ascii=False, indent=2)
+
+
+def appliquer_corrections(df: pd.DataFrame, corr_match: Optional[dict]) -> pd.DataFrame:
+    """Réattribue les actions : d'abord action par action, sinon joueuse entière. La colonne
+    player_bepro garde le nom exporté (après nommer_joueuses_sans_nom)."""
+    if df is None or df.empty:
+        return df
+    df = df.copy()
+    if "player_bepro" not in df.columns:
+        df["player_bepro"] = df["player"]
+    if not corr_match:
+        return df
+    orig = df["player_bepro"].astype(str)
+    j = corr_match.get("joueuses") or {}
+    nouv = orig.map(lambda p: j.get(p) or p)
+    ev = corr_match.get("evenements") or {}
+    if ev:
+        cles = [cle_evenement(p, t, o) for p, t, o in zip(df["period"], df["time_ms"], orig)]
+        force = pd.Series([ev.get(c) for c in cles], index=df.index)
+        nouv = force.where(force.notna() & (force != ""), nouv)
+    df["player"] = nouv
+    return df
+
+
 def est_sans_nom(name: str) -> bool:
     return bool(_SANS_NOM.fullmatch(str(name or "").strip()))
 
@@ -195,13 +252,16 @@ def bepro_events_frame(events: List[dict], match_id: str = "") -> pd.DataFrame:
                                        "events", "x", "y", "to_x", "to_y"])
 
 
-def load_bepro_folder(folder: str = BEPRO_FOLDER) -> Dict[str, dict]:
-    """Tous les exports du dossier, un par match : {nom: {"info", "key", "df"}}.
+def load_bepro_folder(folder: str = BEPRO_FOLDER, corrections_path: Optional[str] = None) -> Dict[str, dict]:
+    """Tous les exports du dossier, un par match : {nom: {"info", "key", "df"}}, corrections
+    de Gestion → Import appliquées (bepro_corrections.json à côté du dossier par défaut).
     Clé de match = (date, domicile, extérieur) ; si le zip ET ses JSON par période sont
     présents, seul le zip est lu (sinon les événements seraient comptés deux fois)."""
     out: Dict[str, dict] = {}
     if not os.path.isdir(folder):
         return out
+    corrections = charger_corrections(corrections_path or os.path.join(
+        os.path.dirname(os.path.normpath(folder)), "bepro_corrections.json"))
     groups: Dict[tuple, List[str]] = {}
     for n in sorted(os.listdir(folder)):
         if not is_bepro_file(n):
@@ -222,8 +282,9 @@ def load_bepro_folder(folder: str = BEPRO_FOLDER) -> Dict[str, dict]:
             continue
         name = chosen[0]
         info = parse_bepro_filename(name)
+        df = nommer_joueuses_sans_nom(bepro_events_frame(ev, name), info.get("date"))
         out[name] = {"info": info, "key": key,
-                     "df": nommer_joueuses_sans_nom(bepro_events_frame(ev, name), info.get("date"))}
+                     "df": appliquer_corrections(df, corrections.get(cle_correction(info)))}
     return out
 
 

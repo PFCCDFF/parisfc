@@ -147,6 +147,32 @@ class TestDossier(unittest.TestCase):
             self.assertIsNone(B.find_bepro_match(bp, "2026-09-12", "Red Star", "U23"))
             self.assertEqual(len(B.find_bepro_match(bp, "2026-09-12", "HAC", "U19")), 2)
 
+    def test_corrections_joueuse_puis_action(self):
+        p1 = [_ev("Sylia Renai", [_passe()], 0.3, 0.9), _ev("Karla Torres", [_passe()], 0.4, 0.5)]
+        p1[1]["event_time"] = 2000
+        with tempfile.TemporaryDirectory() as d:
+            dossier = os.path.join(d, "bepro")
+            os.makedirs(dossier)
+            with open(os.path.join(dossier, NOM_ZIP), "wb") as f:
+                f.write(_zip({"a_1st Half.json": p1}))
+            info = B.parse_bepro_filename(NOM_ZIP)
+            cle = B.cle_correction(info)
+            chemin = os.path.join(d, "bepro_corrections.json")
+            # Feuille de match fausse : toutes les actions de « Sylia Renai » sont à Hawa Sangare,
+            # sauf une action précise rendue à Karla Torres.
+            B.enregistrer_corrections({cle: {
+                "joueuses": {"Sylia Renai": "Hawa Sangare"},
+                "evenements": {B.cle_evenement("1st Half", 2000, "Karla Torres"): "Nessma Mouradi"},
+            }, "vide": {"joueuses": {}}}, chemin)
+            self.assertNotIn("vide", B.charger_corrections(chemin))
+            df = B.find_bepro_match(B.load_bepro_folder(dossier), "2026-09-12")
+            self.assertEqual(list(df["player"]), ["Hawa Sangare", "Nessma Mouradi"])
+            self.assertEqual(list(df["player_bepro"]), ["Sylia Renai", "Karla Torres"])
+            # sans correction : noms d'origine, colonne player_bepro présente
+            os.remove(chemin)
+            df = B.find_bepro_match(B.load_bepro_folder(dossier), "2026-09-12")
+            self.assertEqual(list(df["player"]), ["Sylia Renai", "Karla Torres"])
+
 
 
 class TestNomsParMaillot(unittest.TestCase):

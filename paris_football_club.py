@@ -7548,16 +7548,23 @@ def sync_bepro_from_drive() -> Tuple[int, int]:
     return ok, fail
 
 
+BEPRO_CORRECTIONS_PATH = os.path.join("data", "bepro_corrections.json")
+
+
 def _bepro_folder_signature() -> tuple:
     if not os.path.isdir(BEPRO_FOLDER):
         return ()
-    return tuple(sorted((n, os.path.getmtime(os.path.join(BEPRO_FOLDER, n))) for n in os.listdir(BEPRO_FOLDER)))
+    sig = tuple(sorted((n, os.path.getmtime(os.path.join(BEPRO_FOLDER, n))) for n in os.listdir(BEPRO_FOLDER)))
+    # Corrections de Gestion → Import : une modification invalide le cache des exports
+    if os.path.exists(BEPRO_CORRECTIONS_PATH):
+        sig += (("__corrections__", os.path.getmtime(BEPRO_CORRECTIONS_PATH)),)
+    return sig
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def _load_bepro_cached(_sig: tuple) -> dict:
     from bepro_utils import load_bepro_folder
-    return load_bepro_folder(BEPRO_FOLDER)
+    return load_bepro_folder(BEPRO_FOLDER, BEPRO_CORRECTIONS_PATH)
 
 
 def _bepro_ok(stats: dict) -> dict:
@@ -17573,6 +17580,122 @@ def render_journal_mises_a_jour(conteneur):
                 st.caption("• " + msg.replace("*", "\\*").replace("_", "\\_"))
 
 
+def render_corrections_bepro():
+    """Mode édition du codage individuel Bepro : réattribuer les actions d'une joueuse (erreur
+    de feuille de match) ou une action précise. L'export d'origine n'est pas modifié : les
+    corrections sont dans data/bepro_corrections.json et appliquées à la lecture."""
+    import bepro_utils as BU
+    try:
+        bepro = _load_bepro_cached(_bepro_folder_signature())
+    except Exception:
+        bepro = {}
+    if not bepro:
+        return
+    st.markdown("**✏️ Corriger le codage individuel Bepro**")
+    st.caption("Quand Bepro a attribué des actions à la mauvaise joueuse (feuille de match erronée…). "
+               "L'export d'origine est conservé : les corrections s'appliquent à tous les rapports "
+               "et restent valables si l'export est réimporté.")
+    matchs = sorted(((n, v) for n, v in bepro.items() if v["info"].get("date") is not None),
+                    key=lambda nv: nv[1]["info"]["date"], reverse=True)
+    if not matchs:
+        return
+    libelles = {f"{v['info']['date']:%d/%m/%Y} · {v['info']['home']} vs {v['info']['away']}": v for _, v in matchs}
+    if st.session_state.pop("_corr_bepro_ok", False):
+        st.success("Corrections enregistrées : les rapports du match sont recalculés.")
+    choix = st.selectbox("Match", list(libelles), key="corr_bepro_match")
+    v = libelles[choix]
+    df = v["df"]
+    if "player_bepro" not in df.columns:
+        df = df.assign(player_bepro=df["player"])
+    pfc = df["team"].astype(str).str.contains(r"paris\s*fc", case=False, regex=True)
+    df = df[pfc] if pfc.any() else df
+    df = df[df["player_bepro"].astype(str).str.strip() != ""]
+    cle = BU.cle_correction(v["info"])
+    corr = BU.charger_corrections(BEPRO_CORRECTIONS_PATH)
+    cm = corr.get(cle) or {}
+    cj = dict(cm.get("joueuses") or {})
+    ce = dict(cm.get("evenements") or {})
+    try:
+        effectif = liste_effectif()
+    except Exception:
+        effectif = []
+    noms_bepro = sorted(df["player_bepro"].astype(str).unique())
+    options = [""] + sorted(set(effectif) | set(noms_bepro) | set(cj.values()) | set(ce.values()))
+    _k = f"corr_bepro_{cle}_{st.session_state.get('_corr_bepro_n', 0)}"
+
+    # 1. Joueuse entière
+    st.markdown("① **Joueuse entière** : toutes ses actions du match passent à la joueuse choisie.")
+    lignes = []
+    for nb in noms_bepro:
+        sub = df[df["player_bepro"].astype(str) == nb]
+        sh = sub["shirt"].astype(str).replace("", pd.NA).dropna()
+        lignes.append({"Nom Bepro": nb, "N°": sh.mode().iloc[0] if not sh.empty else "",
+                       "Actions": len(sub), "Joueuse réelle": cj.get(nb, "")})
+    ed = st.data_editor(pd.DataFrame(lignes), hide_index=True, width="stretch", key=f"{_k}_j",
+                        disabled=["Nom Bepro", "N°", "Actions"],
+                        column_config={"Joueuse réelle": st.column_config.SelectboxColumn(
+                            "Joueuse réelle", options=options,
+                            help="Vide = nom de l'export conservé.")})
+    if st.button("💾 Enregistrer les joueuses", key=f"{_k}_j_save"):
+        cj = {r["Nom Bepro"]: r["Joueuse réelle"] for _, r in ed.iterrows()
+              if r["Joueuse réelle"] and r["Joueuse réelle"] != r["Nom Bepro"]}
+        corr[cle] = {"joueuses": cj, "evenements": ce}
+        _enregistrer_corrections_bepro(corr)
+
+    # 2. Action par action
+    with st.expander("② Action par action"):
+        actuelles = sorted(df["player"].astype(str).unique())
+        j = st.selectbox("Actions actuellement attribuées à", actuelles, key=f"{_k}_ej")
+        sub = df[df["player"].astype(str) == j]
+        lig = []
+        for _, r in sub.iterrows():
+            try:
+                t = float(r["time_ms"]) / 1000.0
+                minute = f"{int(t // 60)}'{int(t % 60):02d}"
+            except (TypeError, ValueError):
+                minute = ""
+            lig.append({"Clé": BU.cle_evenement(r["period"], r["time_ms"], r["player_bepro"]),
+                        "Mi-temps": "MT1" if "1st" in str(r["period"]) else ("MT2" if "2nd" in str(r["period"]) else str(r["period"])),
+                        "Minute": minute,
+                        "Actions": ", ".join(str(e.get("event_name")) for e in (r["events"] or [])),
+                        "Joueuse": r["player"]})
+        if not lig:
+            st.caption("Aucune action.")
+        else:
+            ed2 = st.data_editor(pd.DataFrame(lig), hide_index=True, width="stretch", height=380,
+                                 key=f"{_k}_e_{j}", disabled=["Mi-temps", "Minute", "Actions"],
+                                 column_config={"Clé": None, "Joueuse": st.column_config.SelectboxColumn(
+                                     "Joueuse", options=options[1:], required=True)})
+            if st.button("💾 Enregistrer les actions", key=f"{_k}_e_save"):
+                for (_, r), (_, r0) in zip(ed2.iterrows(), pd.DataFrame(lig).iterrows()):
+                    nom_bepro = r["Clé"].rsplit("|", 1)[-1]
+                    defaut = cj.get(nom_bepro) or nom_bepro
+                    if r["Joueuse"] == defaut:
+                        ce.pop(r["Clé"], None)
+                    elif r["Joueuse"] != r0["Joueuse"] or r["Clé"] in ce:
+                        ce[r["Clé"]] = r["Joueuse"]
+                corr[cle] = {"joueuses": cj, "evenements": ce}
+                _enregistrer_corrections_bepro(corr)
+    if cj or ce:
+        st.caption(f"Corrections en place pour ce match : {len(cj)} joueuse(s), {len(ce)} action(s).")
+        if st.button("↩️ Revenir au codage Bepro d'origine", key=f"{_k}_reset"):
+            corr.pop(cle, None)
+            _enregistrer_corrections_bepro(corr)
+
+
+def _enregistrer_corrections_bepro(corr: dict):
+    import bepro_utils as BU
+    try:
+        BU.enregistrer_corrections(corr, BEPRO_CORRECTIONS_PATH)
+    except Exception as e:
+        st.error(f"Corrections non enregistrées : {e}")
+        return
+    _load_bepro_cached.clear()
+    st.session_state["_corr_bepro_n"] = st.session_state.get("_corr_bepro_n", 0) + 1
+    st.session_state["_corr_bepro_ok"] = True
+    st.rerun()
+
+
 def render_sources_matchs():
     """Matchs codés à la fois par l'analyste (Sportscode) et par Bepro : choix du flux de
     données pour le rapport collectif et pour les rapports individuels."""
@@ -18688,6 +18811,7 @@ def render_import_csv():
     render_import_bepro()
     render_scores_bepro()
     render_sources_matchs()
+    render_corrections_bepro()
 
     st.divider()
     render_import_trombi()
