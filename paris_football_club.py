@@ -7590,6 +7590,57 @@ def save_scores_matchs(scores: dict) -> bool:
         return False
 
 
+SOURCES_MATCHS_PATH = os.path.join("data", "sources_matchs.json")
+# Matchs codés à la fois par l'analyste (Sportscode) et par Bepro : flux utilisé par volet.
+# Par défaut, collectif = analyste, individuel = Bepro (comportement d'origine).
+SOURCES_DEFAUT = {"collectif": "analyste", "individuel": "bepro"}
+SOURCES_LIBELLES = {"analyste": "Analyste (Sportscode)", "bepro": "Bepro"}
+
+
+def cle_match(date, categorie: str = "") -> str:
+    """Clé « AAAA-MM-JJ|U19 » d'un match (même forme que scores_matchs.json)."""
+    d = pd.to_datetime(date, errors="coerce")
+    return f"{d:%Y-%m-%d}|{(categorie or '').strip().upper() or 'U'}" if pd.notna(d) else ""
+
+
+def load_sources_matchs() -> dict:
+    """{"AAAA-MM-JJ|U19": {"collectif": "bepro", "individuel": "analyste"}}"""
+    try:
+        with open(SOURCES_MATCHS_PATH, encoding="utf-8") as f:
+            return json.load(f) or {}
+    except Exception:
+        return {}
+
+
+def save_sources_matchs(sources: dict) -> bool:
+    try:
+        os.makedirs(os.path.dirname(SOURCES_MATCHS_PATH), exist_ok=True)
+        with open(SOURCES_MATCHS_PATH, "w", encoding="utf-8") as f:
+            json.dump(sources, f, ensure_ascii=False, indent=2)
+        return True
+    except Exception as e:
+        _warn(f"Sources des matchs : enregistrement impossible → {e}")
+        return False
+
+
+def source_match(date, categorie: str, volet: str) -> str:
+    """Flux choisi (« analyste » ou « bepro ») pour le volet « collectif » ou « individuel »
+    d'un match couvert par les deux sources."""
+    v = (load_sources_matchs().get(cle_match(date, categorie)) or {}).get(volet)
+    return v if v in SOURCES_LIBELLES else SOURCES_DEFAUT[volet]
+
+
+def _bepro_individuel(bepro: dict, r: dict):
+    """Export Bepro d'une ligne de match pour le rapport individuel, sauf si le staff a choisi
+    le flux de l'analyste pour ce match (Gestion → Import → Source des données)."""
+    from bepro_utils import find_bepro_match
+    tac = r.get("tac_obj") or {}
+    cat = _categorie_match_row(r)
+    if not tac.get("bepro_only") and source_match(r.get("date"), cat, "individuel") == "analyste":
+        return None
+    return find_bepro_match(bepro, r.get("date"), r.get("adversaire", ""), cat)
+
+
 def bepro_only_matches(tac_files: list) -> list:
     """Matchs couverts par un export Bepro mais sans fichier Sportscode (même date, même
     catégorie) : pseudo-fichiers tactiques pour qu'ils apparaissent dans le rapport individuel
@@ -7715,7 +7766,7 @@ def get_bepro_kpi_scores(match_rows: list, player: str, gps_match_df=None) -> di
             return {}
         parts = []
         for r in match_rows:
-            bdf = find_bepro_match(bepro, r.get("date"), r.get("adversaire", ""), _categorie_match_row(r))
+            bdf = _bepro_individuel(bepro, r)
             if bdf is None:
                 return {}
             inp = bepro_kpi_inputs(bdf)
@@ -7808,8 +7859,7 @@ def get_bepro_stats_for_matches(match_rows: list, player: str) -> dict:
         bepro = _load_bepro_cached(_bepro_folder_signature())
         if not bepro:
             return {}
-        dfs = [find_bepro_match(bepro, r.get("date"), r.get("adversaire", ""), _categorie_match_row(r))
-               for r in match_rows]
+        dfs = [_bepro_individuel(bepro, r) for r in match_rows]
         found = [d for d in dfs if d is not None]
         if not found:
             return {}
@@ -14758,11 +14808,34 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
                 _dft_c = _sr_c["tac_obj"].get("df")
                 bloc_supprimer_match(_sr_c["tac_obj"], _sd_c, "perf_match_sel_collectif", user_profile, permissions)
 
+                # Bepro : match sans Sportscode, ou match codé des deux côtés pour lequel le
+                # staff a choisi Bepro pour le collectif (Gestion → Import → Source des données).
+                _tb = None
                 if _sr_c["tac_obj"].get("bepro_only"):
-                    # Match Bepro sans Sportscode : indicateurs collectifs recalculés depuis
-                    # les événements Bepro (bepro_utils.compute_bepro_collective_report).
-                    from bepro_utils import compute_bepro_collective_report
                     _tb = _sr_c["tac_obj"]
+                elif _dft_c is not None and source_match(_sr_c["tac_obj"].get("date"), _categorie_match_row(_sr_c),
+                                                         "collectif") == "bepro":
+                    try:
+                        from bepro_utils import find_bepro_match
+                        _bdf_c = find_bepro_match(_load_bepro_cached(_bepro_folder_signature()),
+                                                  _sr_c["tac_obj"].get("date"), _sr_c.get("adversaire", ""),
+                                                  _categorie_match_row(_sr_c))
+                    except Exception as _e_bdc:
+                        _bdf_c = None
+                        _warn(f"Bepro : export du match illisible → {_e_bdc}")
+                    if _bdf_c is not None:
+                        _ctx_b = _get_match_context(_dft_c)
+                        _tb = {**_sr_c["tac_obj"], "bepro_df": _bdf_c,
+                               "score": f"{_ctx_b.get('score_pfc', '')}-{_ctx_b.get('score_adv', '')}"}
+                        st.caption("📦 Source : Bepro (codage de l'analyste aussi disponible — "
+                                   "choix dans Gestion → Import → Source des données).")
+                    else:
+                        st.caption("⚠️ Bepro choisi pour ce match mais export introuvable : codage de l'analyste affiché.")
+
+                if _tb is not None:
+                    # Indicateurs collectifs recalculés depuis les événements Bepro
+                    # (bepro_utils.compute_bepro_collective_report).
+                    from bepro_utils import compute_bepro_collective_report
                     _sc_b = [x.strip() for x in str(_tb.get("score") or "").split("-")]
                     _ok_sc = len(_sc_b) == 2 and all(x.isdigit() for x in _sc_b)
                     st.markdown(f"### Paris FC  {_sc_b[0] if _ok_sc else ''} – {_sc_b[1] if _ok_sc else ''}  "
@@ -17447,6 +17520,62 @@ def render_scores_bepro():
             st.success("Scores enregistrés.")
 
 
+def render_sources_matchs():
+    """Matchs codés à la fois par l'analyste (Sportscode) et par Bepro : choix du flux de
+    données pour le rapport collectif et pour les rapports individuels."""
+    try:
+        bepro = _load_bepro_cached(_bepro_folder_signature())
+    except Exception:
+        bepro = {}
+    if not bepro:
+        return
+    from bepro_utils import bepro_categorie
+    # Matchs Sportscode présents (date + catégorie lues dans le nom de fichier, sans les ouvrir)
+    analyste = set()
+    for d in (TACTICAL_FOLDER, "data/tactical"):
+        if not os.path.isdir(d):
+            continue
+        for f in os.listdir(d):
+            if f.lower().endswith(".csv") and is_tactical_file(f):
+                dt = parse_tactical_filename(f).get("date")
+                m_ = re.search(r"U(\d{2})", f.upper())
+                if dt is not None and pd.notna(dt):
+                    analyste.add(cle_match(dt, f"U{m_.group(1)}" if m_ else ""))
+    sources = load_sources_matchs()
+    lignes = []
+    for v in sorted(bepro.values(), key=lambda v: v["info"]["date"] or pd.Timestamp(0), reverse=True):
+        info = v["info"]
+        if info.get("date") is None:
+            continue
+        cle = cle_match(info["date"], bepro_categorie(info))
+        if cle not in analyste:
+            continue
+        choix = {**SOURCES_DEFAUT, **(sources.get(cle) or {})}
+        lignes.append({"Clé": cle, "Date": info["date"].strftime("%d/%m/%Y"),
+                       "Match": f"{info['home']} vs {info['away']}",
+                       "Collectif": SOURCES_LIBELLES.get(choix["collectif"], SOURCES_LIBELLES["analyste"]),
+                       "Individuel": SOURCES_LIBELLES.get(choix["individuel"], SOURCES_LIBELLES["bepro"])})
+    st.markdown("**🔀 Source des données** — matchs codés par l'analyste et par Bepro")
+    if not lignes:
+        st.caption("Aucun match n'est codé à la fois sous Sportscode et dans Bepro.")
+        return
+    st.caption("Flux utilisé pour le rapport collectif et pour les rapports individuels de chaque match. "
+               "Par défaut : collectif = analyste, individuel = Bepro. Score, poste et GPS ne changent pas.")
+    opts = list(SOURCES_LIBELLES.values())
+    ed = st.data_editor(pd.DataFrame(lignes), hide_index=True, width="stretch", key="sources_matchs_ed",
+                        disabled=["Clé", "Date", "Match"],
+                        column_config={"Clé": None,
+                                       "Collectif": st.column_config.SelectboxColumn("Collectif", options=opts, required=True),
+                                       "Individuel": st.column_config.SelectboxColumn("Individuel", options=opts, required=True)})
+    if st.button("💾 Enregistrer les sources", key="sources_matchs_save"):
+        inv = {lib: k for k, lib in SOURCES_LIBELLES.items()}
+        for _, r in ed.iterrows():
+            sources[r["Clé"]] = {"collectif": inv.get(r["Collectif"], SOURCES_DEFAUT["collectif"]),
+                                 "individuel": inv.get(r["Individuel"], SOURCES_DEFAUT["individuel"])}
+        if save_sources_matchs(sources):
+            st.success("Sources enregistrées : les rapports utilisent désormais ces flux.")
+
+
 # =========================
 # RECRUTEMENT — fiches des joueuses suivies (rapport individuel depuis un CSV Sportscode)
 # =========================
@@ -18505,6 +18634,7 @@ def render_import_csv():
     st.divider()
     render_import_bepro()
     render_scores_bepro()
+    render_sources_matchs()
 
     st.divider()
     render_import_trombi()
