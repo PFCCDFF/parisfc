@@ -117,6 +117,12 @@ PostgREST (Supabase) plafonne les réponses à 1000 lignes par défaut. `backfil
 
 Les profils sont gérés dans Gestion → 🔐 Profils & permissions (`render_profils_acces`, `acces_utils.py`, `sql/2026-12-03_profils_acces.sql`) : `{profil, mdp_hash, role, permissions[], joueuse, actif, doit_changer_mdp}`. Mots de passe hachés (PBKDF2-SHA256, sel aléatoire) : un admin ne peut que les réinitialiser (mot de passe généré, affiché une fois, à changer à la connexion suivante) ; chacun change le sien dans la barre latérale (`formulaire_changer_mdp`). `load_permissions()` renvoie la même structure qu'avant (`{profil: {"password_hash", "permissions", "player", "role"}}`) ; la connexion vérifie le hachage. Transition : tant que la table est vide, l'ancien fichier Excel du Drive `Classeurs permissions streamlit.xlsx` (mots de passe en clair) est lu par `load_permissions_excel` ; le bouton « Reprendre les profils du Drive » les recopie (mots de passe hachés, toujours valables), après quoi le fichier n'est plus utilisé. Trois rôles : `ROLE_ADMIN` / `ROLE_STAFF` / `ROLE_JOUEUSE` (ce dernier scopé à une seule joueuse via `joueuse`) ; droits complémentaires `all` (= Admin), `update_data`, `medical`, `kine` (`acces_utils.DROITS`). Le profil « Staff Pro » est reconnu par son nom. Un profil désactivé ou supprimé est déconnecté au rerun suivant ; le dernier admin actif ne peut être ni rétrogradé, ni désactivé, ni supprimé.
 
+### 10. Contrôles d'accès (lot sécurité du 14/12/2026)
+
+- Rôles par rubrique = `RUBRIQUES_ACCUEIL`, revérifiés à chaque affichage dans `script_streamlit` (pas seulement au clic sur la tuile) : toute nouvelle rubrique doit y figurer avec ses rôles. Entraînement = staff. Profil Joueuse sans joueuse associée : aucune page.
+- Une joueuse ne voit qu'elle-même : rapprocher les noms avec `meme_joueuse` (nom officiel, ou mêmes mots / inclusion avec 2 mots minimum), jamais sur un seul mot commun ni en repli sur la première joueuse d'une liste.
+- Médical : `niveau_acces` None → refus. Connexion : pas de repli sur l'Excel du Drive quand Supabase ne répond pas (`load_profils_app` / `_profils_erreur`) ; 5 essais ratés → profil bloqué 15 min (`connexion_bloquee`, compteur en mémoire du serveur, remis à zéro au redémarrage) ; `st.session_state.clear()` à la connexion et à la déconnexion.
+
 ## Tests
 
 - `unittest` (pas pytest). Fichiers `tests/test_*.py`, chaque fichier bricole `sys.path` en tête pour importer les modules racine directement.

@@ -3072,6 +3072,22 @@ def nom_tokens(nom: str) -> frozenset:
     return frozenset(nettoyer_nom_joueuse(nom).split())
 
 
+def meme_joueuse(a, b) -> bool:
+    """Deux noms désignent-ils la même joueuse ? Nom officiel commun (canon_joueuse), sinon
+    mêmes mots, ou tous les mots de l'un dans l'autre (au moins 2 mots de chaque côté).
+    Jamais sur un seul mot commun : un prénom partagé ne suffit pas."""
+    if not a or not b:
+        return False
+    try:
+        ca, cb = canon_joueuse(str(a)), canon_joueuse(str(b))
+    except Exception:
+        ca, cb = str(a), str(b)
+    ta, tb = nom_tokens(ca), nom_tokens(cb)
+    if not ta or not tb:
+        return False
+    return ta == tb or (len(ta) >= 2 and len(tb) >= 2 and (ta <= tb or tb <= ta))
+
+
 def extract_any_date_from_string(s: str):
     """Extract a date from a filename / label with many possible formats.
 
@@ -4885,22 +4901,70 @@ def _infer_role(perm_list: list, player) -> str:
     return ROLE_STAFF
 
 
+CONNEXION_MAX_ECHECS = 5        # essais ratés avant blocage du profil
+CONNEXION_BLOCAGE_MIN = 15      # durée du blocage
+
+
+@st.cache_resource
+def _echecs_connexion() -> dict:
+    """Échecs de connexion par profil, partagés par toutes les sessions du serveur (un
+    rechargement de page ne remet pas le compteur à zéro) : {profil: (nb, dernier échec)}."""
+    return {"_verrou": threading.Lock()}
+
+
+def connexion_bloquee(profil: str) -> int:
+    """Minutes de blocage restantes pour ce profil (0 = connexion permise)."""
+    reg = _echecs_connexion()
+    with reg["_verrou"]:
+        nb, t = reg.get(profil.lower(), (0, 0.0))
+    if nb < CONNEXION_MAX_ECHECS:
+        return 0
+    reste = CONNEXION_BLOCAGE_MIN * 60 - (time.time() - t)
+    return int(reste // 60) + 1 if reste > 0 else 0
+
+
+def noter_connexion(profil: str, ok: bool) -> None:
+    reg = _echecs_connexion()
+    with reg["_verrou"]:
+        if ok:
+            reg.pop(profil.lower(), None)
+            return
+        nb, t = reg.get(profil.lower(), (0, 0.0))
+        if nb >= CONNEXION_MAX_ECHECS and time.time() - t >= CONNEXION_BLOCAGE_MIN * 60:
+            nb = 0  # blocage terminé : nouveau cycle d'essais
+        reg[profil.lower()] = (nb + 1, time.time())
+    if not ok and nb + 1 >= CONNEXION_MAX_ECHECS:
+        _warn(f"Connexion : profil « {profil} » bloqué {CONNEXION_BLOCAGE_MIN} min après {nb + 1} essais ratés.")
+
+
 def get_user_role(user_profile: str, permissions: dict) -> str:
     """Retourne le rôle (Admin/Staff/Joueuse) du profil connecté."""
     return permissions.get(user_profile, {}).get("role", ROLE_STAFF)
 
 
 @st.cache_data(ttl=60, show_spinner=False)
-def load_profils_app():
-    """Profils d'accès gérés dans l'app (table profils_acces, acces_utils.py) : liste de lignes,
-    None si Supabase n'est pas configuré ou si la table n'existe pas encore."""
+def _profils_app_cache():
+    """Lecture de la table profils_acces. Une erreur n'est pas mise en cache (exception)."""
     _sb = get_supabase_client()
     if _sb is None:
         return None
+    return _sb.table("profils_acces").select("*").order("profil").execute().data or []
+
+
+def load_profils_app():
+    """Profils d'accès gérés dans l'app (table profils_acces, acces_utils.py) : liste de lignes,
+    None si Supabase n'est pas configuré ou ne répond pas (st.session_state["_profils_erreur"]
+    est alors posé : la connexion est refusée, sans repli sur le fichier Excel du Drive)."""
     try:
-        return _sb.table("profils_acces").select("*").order("profil").execute().data or []
-    except Exception:
+        lignes = _profils_app_cache()
+        st.session_state.pop("_profils_erreur", None)
+        return lignes
+    except Exception as e:
+        st.session_state["_profils_erreur"] = str(e)[:200]
         return None
+
+
+load_profils_app.clear = _profils_app_cache.clear
 
 
 def source_permissions() -> str:
@@ -4919,7 +4983,11 @@ def load_permissions():
             if d.get("player"):
                 d["player"] = nettoyer_nom_joueuse(str(d["player"]))
         return perms
-    return load_permissions_excel()
+    if st.session_state.get("_profils_erreur") or lignes is None and get_supabase_client() is not None:
+        # Supabase injoignable (ou table illisible) : surtout pas l'Excel aux mots de passe en
+        # clair — un profil désactivé ou un ancien mot de passe redeviendrait valable.
+        return {}
+    return load_permissions_excel()  # transition : table créée mais encore vide
 
 
 def enregistrer_profil(champs: dict, profil_id: int = None) -> str:
@@ -13027,9 +13095,12 @@ def _render_gps_match_tab(gps_match: "pd.DataFrame", player_name: str, permissio
                     if r not in skip_rows
                     and not any(k in str(r) for k in ["Transition", "Carton", "def "])
                 ] if "Row" in df_tactic.columns else []
+                if player_name:  # profil joueuse : seulement elle, jamais un autre nom du fichier
+                    tac_players = [p for p in tac_players if meme_joueuse(p, player_name)]
 
                 if not tac_players:
-                    st.warning("Aucune joueuse trouvée dans ce fichier tactique.")
+                    st.warning("Vous n'apparaissez pas dans ce fichier tactique." if player_name
+                               else "Aucune joueuse trouvée dans ce fichier tactique.")
                 else:
                     # Sélecteur de joueuse — pré-sélectionner si contexte joueuse
                     default_idx = 0
@@ -15230,14 +15301,13 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
                             _tplayers = sorted(_lineup_players)
 
                     with _cpj:
-                        _di = 0
+                        _di, _trouvee = 0, None
                         if _perf_player:
-                            _pn = normalize_str(_perf_player)
                             for _ii, _pp in enumerate(_tplayers):
-                                if normalize_str(_pp)==_pn or _pn in normalize_str(_pp): _di=_ii; break
+                                if meme_joueuse(_pp, _perf_player): _di, _trouvee = _ii, _pp; break
 
                         if role == ROLE_JOUEUSE:
-                            _sp = _tplayers[_di] if _tplayers else None
+                            _sp = _trouvee
                             if _sp:
                                 st.markdown(f"**Joueuse :** {_sp}")
                             elif _tplayers:
@@ -15352,7 +15422,7 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
 
             # Résoudre le nom par défaut depuis le contrôle global
             _pgps_default = _pgps_name if _pgps_name in _all_gps_p else (
-                next((p for p in _all_gps_p if nom_tokens(p) & nom_tokens(_perf_player or "")), None)
+                next((p for p in _all_gps_p if meme_joueuse(p, _perf_player)), None)
                 if _perf_player else None
             ) or (_all_gps_p[0] if _all_gps_p else None)
 
@@ -15362,7 +15432,7 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
             if role == ROLE_JOUEUSE:
                 # Jamais de repli sur une autre joueuse (_all_gps_p[0]) ni de sélecteur
                 _pgps = (_pgps_name if _pgps_name in _all_gps_p else next(
-                    (p for p in _all_gps_p if nom_tokens(p) & nom_tokens(_perf_player or "")), None)
+                    (p for p in _all_gps_p if meme_joueuse(p, _perf_player)), None)
                     if _perf_player else None)
                 if _pgps:
                     st.caption(f"Joueuse : **{_pgps}**")
@@ -15402,7 +15472,7 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
 
         if _obj_staff:
             _obj_liste = liste_effectif()
-            _obj_def = next((p for p in _obj_liste if nom_tokens(p) & nom_tokens(_pgps_name or _perf_player or "")), None)
+            _obj_def = next((p for p in _obj_liste if meme_joueuse(p, _pgps_name or _perf_player)), None)
             _obj_sel = st.selectbox(
                 "Joueuse", _obj_liste,
                 index=_obj_liste.index(_obj_def) if _obj_def in _obj_liste else 0,
@@ -15410,7 +15480,7 @@ def render_performance_page(pfc_kpi, edf_kpi, pfc_kpi_all, edf_kpi_all,
             ) if _obj_liste else None
         else:
             _obj_sel = next((p for p in liste_effectif(load_objectifs_joueuses())
-                             if nom_tokens(p) & nom_tokens(_perf_player or "")), None)
+                             if meme_joueuse(p, _perf_player)), None)
             if _obj_sel:
                 st.caption(f"Joueuse : **{_obj_sel}**")
             else:
@@ -18945,7 +19015,7 @@ _ICONES_RUBRIQUES = {
 # (rubrique, description, icône, rôles autorisés — None = tout le monde)
 RUBRIQUES_ACCUEIL = [
     ("Matchs", "Analyses collectives et individuelles, évaluations post-match", "ballon", None),
-    ("Entraînement", "Saisie des RPE, calendrier des séances, charge vs match", "halteres", None),
+    ("Entraînement", "Saisie des RPE, calendrier des séances, charge vs match", "halteres", (ROLE_ADMIN, ROLE_STAFF)),
     ("Monitoring", "Séance, semaine, période, GPS matchs, charge ACWR", "pouls", None),
     ("Objectifs", "Plans de développement individuels", "cible", None),
     ("Bilan", "Fiche bilan périodique de la joueuse", "bilan", None),
@@ -19064,9 +19134,7 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
             formulaire_changer_mdp(user_profile, demander_actuel=True, cle="mdp_sb")
 
     if _sb.button("🔒 Déconnexion"):
-        st.session_state.authenticated = False
-        st.session_state.user_profile = None
-        st.session_state["pfc_rubrique"] = None
+        st.session_state.clear()  # données chargées, rapports en cache, rubrique ouverte…
         st.rerun()
 
     # Journal des mises à jour (staff uniquement : les messages citent des rubriques réservées)
@@ -19132,10 +19200,23 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
     role = get_user_role(user_profile, permissions)
     _is_staff_pro = str(user_profile).strip().lower() in ("staff pro", "staffpro", "staff_pro")
 
+    # Profil joueuse sans joueuse associée : aucune page (sinon les menus proposeraient tout l'effectif)
+    if role == ROLE_JOUEUSE and not player_name:
+        st.error("Ton profil n'est associé à aucune joueuse : demande à un administrateur de le compléter.")
+        return
+
     if page is None:
         page = st.session_state.get("pfc_rubrique")
     if page is None:
         _render_accueil(user_profile, role, _is_staff_pro)
+        return
+    # Contrôle d'accès commun : mêmes rôles que les tuiles de l'accueil, vérifiés à chaque
+    # affichage de la rubrique (pas seulement au clic sur la tuile).
+    _roles_page = next((r for (n, _, _, r) in RUBRIQUES_ACCUEIL if n == page), None)
+    if _roles_page and role not in _roles_page:
+        st.session_state["pfc_rubrique"] = None
+        st.error("Accès réservé : cette rubrique n'est pas ouverte à ton profil.")
+        st.button("←  Accueil", key="pfc_btn_accueil_refus", on_click=_aller_rubrique, args=(None,))
         return
     with st.container(key="pfc_retour"):
         st.button("←  Accueil", key="pfc_btn_accueil", on_click=_aller_rubrique, args=(None,))
@@ -20158,6 +20239,9 @@ def script_streamlit(pfc_kpi, edf_kpi, permissions, user_profile, page=None, sid
             # staff = résumé (état, zone, côté, retour prévu) et mesures.
             import medical_utils as _MU
             _med_niveau = _MU.niveau_acces((permissions.get(user_profile) or {}).get("permissions", []), role)
+            if _med_niveau is None:
+                st.error("Accès réservé au staff.")
+                st.stop()
             _med_pathos = load_pathologies()
             if _med_niveau == _MU.MEDECIN:
                 render_alertes_kine(_med_kine_df)
@@ -20943,7 +21027,11 @@ def main():
 
     permissions = load_permissions()
     if not permissions:
-        st.error("Impossible de charger les profils d'accès (ni dans l'app, ni dans le fichier du Drive).")
+        if st.session_state.get("_profils_erreur"):
+            _warn(f"Profils d'accès illisibles : {st.session_state['_profils_erreur']}")
+            st.error("Connexion momentanément impossible (base des profils injoignable). Réessaie dans quelques minutes.")
+        else:
+            st.error("Impossible de charger les profils d'accès.")
         st.stop()
 
     if "authenticated" not in st.session_state:
@@ -20959,6 +21047,10 @@ def main():
             if submitted:
                 username = (username or "").strip()
                 _p = permissions.get(username, {}) if username else {}
+                _bloc = connexion_bloquee(username) if username else 0
+                if _bloc:
+                    st.error(f"Trop d'essais ratés : réessaie dans {_bloc} min.")
+                    st.stop()
                 if _p.get("password_hash"):  # profils gérés dans l'app : mot de passe haché
                     import acces_utils as _AU
                     _ok = _AU.verifier(password or "", _p["password_hash"])
@@ -20966,7 +21058,10 @@ def main():
                     _pwd_attendu = _p.get("password", "")
                     _ok = bool(_pwd_attendu and _pwd_attendu.lower() != "nan" and password
                                and hmac.compare_digest(password.encode("utf-8"), _pwd_attendu.encode("utf-8")))
+                if username:
+                    noter_connexion(username, _ok)
                 if _ok:
+                    st.session_state.clear()  # rien de la session précédente (onglet partagé)
                     st.session_state.authenticated = True
                     st.session_state.user_profile = username
                     st.session_state["_mdp_a_changer"] = bool(_p.get("doit_changer_mdp"))
@@ -20980,8 +21075,7 @@ def main():
 
     # Profil désactivé ou supprimé pendant la session : retour à la connexion
     if st.session_state.user_profile not in permissions:
-        st.session_state.authenticated = False
-        st.session_state.user_profile = None
+        st.session_state.clear()
         st.rerun()
 
     # Mot de passe réinitialisé par un admin : à changer avant d'accéder à l'app
