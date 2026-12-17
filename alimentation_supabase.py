@@ -347,6 +347,9 @@ def _capteur(sb, nom: str, cache: dict):
 
 
 def _ecrire_gps(sb, sessions: list, lien: dict, ids_j: dict, capteurs: dict) -> int:
+    # sessions_gps.joueuse_id est obligatoire : les noms absents de l'Effectif (non rattachés,
+    # invisibles dans l'app aussi) ne sont pas envoyés ; comptés dans « gps_non_rattaches ».
+    sessions = [g for g in sessions if ids_j.get(g["joueuse"])]
     lignes = [{**g["metriques"], **lien, "joueuse_id": ids_j.get(g["joueuse"]),
                "capteur_id": _capteur(sb, g["capteur"], capteurs)} for g in sessions]
     ids = _inserer(sb, "sessions_gps", lignes, retour=True)
@@ -359,7 +362,7 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
     """Met Supabase en accord avec `prep`. Retourne les comptes de ce qui a été écrit."""
     st = {"matchs_ecrits": 0, "matchs_inchanges": 0, "matchs_supprimes": 0,
           "seances_ecrites": 0, "seances_inchangees": 0, "seances_supprimees": 0,
-          "actions": 0, "bepro": 0, "gps": 0, "joueuses_ajoutees": 0}
+          "actions": 0, "bepro": 0, "gps": 0, "gps_non_rattaches": 0, "joueuses_ajoutees": 0}
     if reconstruire:
         for t in TABLES_RECONSTRUITES:
             _vider(sb, t, log)
@@ -398,6 +401,7 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
                 "joueuse_id": exist.get(b["joueuse"])} for b in m["bepro"]]
         _inserer(sb, "evenements_bepro", bps)
         st["gps"] += _ecrire_gps(sb, m["gps"], {"match_id": mid, "entrainement_id": None}, exist, capteurs)
+        st["gps_non_rattaches"] += sum(not exist.get(g["joueuse"]) for g in m["gps"])
         sb.table("matchs").update({"empreinte": emp}).eq("id", mid).execute()
         st["matchs_ecrits"] += 1
         st["actions"] += len(evs)
@@ -427,6 +431,7 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
         else:
             eid = sb.table("entrainements").insert(ligne).execute().data[0]["id"]
         st["gps"] += _ecrire_gps(sb, e["gps"], {"match_id": None, "entrainement_id": eid}, exist, capteurs)
+        st["gps_non_rattaches"] += sum(not exist.get(g["joueuse"]) for g in e["gps"])
         sb.table("entrainements").update({"empreinte": emp}).eq("id", eid).execute()
         st["seances_ecrites"] += 1
       except Exception as ex:

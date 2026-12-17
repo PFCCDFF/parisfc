@@ -100,6 +100,7 @@ class TestEcrire(unittest.TestCase):
         self.assertEqual(len(sb.db["sessions_gps"]), 2)          # match + séance
         self.assertEqual(len(sb.db["zones_vitesse_gps"]), 2)
         self.assertEqual(len(sb.db["evenements_bepro"]), 1)
+        self.assertTrue(all(r["joueuse_id"] for r in sb.db["sessions_gps"]))
 
         # Nuit suivante sans changement : rien n'est réécrit
         st = A.ecrire(sb, _prep(), log=lambda m: None)
@@ -136,6 +137,14 @@ class TestEcrire(unittest.TestCase):
         st = A.ecrire(sb, _prep(), log=lambda m: None)
         self.assertEqual((st["matchs_ecrits"], st["seances_ecrites"]), (1, 1))
         self.assertEqual(len(sb.db["evenements_match"]), 3)   # pas de doublon
+
+    def test_gps_non_rattache_ignore(self):
+        sb = _SB()
+        p = _prep()
+        p["entrainements"]["2026-12-03|U19"]["gps"].append(
+            {"joueuse": None, "capteur": "GF1", "metriques": {}, "zones": []})
+        st = A.ecrire(sb, p, reconstruire=True, log=lambda m: None)
+        self.assertEqual((st["gps"], st["gps_non_rattaches"]), (2, 1))
 
     def test_json_ok(self):
         self.assertIsNone(A.json_ok(float("nan")))
