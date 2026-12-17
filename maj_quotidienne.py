@@ -3,8 +3,8 @@ maj_quotidienne.py
 
 Mise à jour quotidienne des données de l'app, sans intervention : même travail que le bouton
 Gestion → « Mettre à jour la base » (téléchargement Drive → data/ des fichiers principaux,
-GPS, GPS match, Bepro et photos, puis suppression du cache Parquet pour qu'il soit
-reconstruit). Lancé chaque nuit par .github/workflows/maj_quotidienne.yml, sur le serveur,
+GPS, GPS match, Bepro et photos, sauvegarde de data/ dans Supabase Storage, puis suppression
+du cache Parquet pour qu'il soit reconstruit). Lancé chaque nuit par .github/workflows/maj_quotidienne.yml, sur le serveur,
 dans le dossier de l'app (lit .streamlit/secrets.toml comme l'app) ; le workflow redémarre
 ensuite le service pour vider les caches en mémoire.
 
@@ -25,6 +25,14 @@ os.environ.setdefault("STREAMLIT_LOGGER_LEVEL", "error")
 logging.getLogger("streamlit").setLevel(logging.ERROR)
 
 
+def _sauvegarder(pfc):
+    import sauvegarde_utils
+    sb = pfc.get_supabase_client()
+    if sb is None:
+        raise RuntimeError("Supabase non configuré (secrets SUPABASE_URL / SUPABASE_SERVICE_KEY)")
+    return sauvegarde_utils.sauvegarder(sb, pfc.DATA_FOLDER, log=log.info)
+
+
 def main() -> int:
     ici = os.path.dirname(os.path.abspath(__file__))
     os.chdir(ici)
@@ -39,6 +47,9 @@ def main() -> int:
         ("GPS match", pfc.sync_gps_match_from_drive),
         ("Bepro", pfc.sync_bepro_from_drive),
         ("Photos", pfc.sync_photos_from_drive),
+        # Après la sync : copie de data/ (fichiers propres au serveur + données de match) dans
+        # Supabase Storage, bucket privé « sauvegardes » (sauvegarde_utils.py).
+        ("Sauvegarde Supabase", lambda: _sauvegarder(pfc)),
     ]
     echecs = []
     for nom, fn in etapes:
