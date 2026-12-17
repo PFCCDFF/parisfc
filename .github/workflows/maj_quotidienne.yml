@@ -7,6 +7,11 @@ on:
   schedule:
     - cron: "0 4 * * *"
   workflow_dispatch:
+    inputs:
+      reconstruire:
+        description: "Vider puis remplir entièrement les tables de match / GPS de Supabase"
+        type: boolean
+        default: false
 
 concurrency:
   group: serveur-parisfc
@@ -32,10 +37,11 @@ jobs:
             [ -x "$PY" ] || PY=python3
             USR=$(systemctl show -p User --value parisfc)
             STATUT=0
+            ARGS="${{ github.event.inputs.reconstruire == 'true' && '--reconstruire' || '' }}"
             if [ -n "$USR" ] && [ "$USR" != "$(whoami)" ]; then
-              sudo -u "$USR" "$PY" maj_quotidienne.py || STATUT=$?
+              sudo -u "$USR" "$PY" maj_quotidienne.py $ARGS || STATUT=$?
             else
-              "$PY" maj_quotidienne.py || STATUT=$?
+              "$PY" maj_quotidienne.py $ARGS || STATUT=$?
             fi
             systemctl restart parisfc
             exit $STATUT

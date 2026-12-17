@@ -9,6 +9,7 @@ dans le dossier de l'app (lit .streamlit/secrets.toml comme l'app) ; le workflow
 ensuite le service pour vider les caches en mémoire.
 
     python3 maj_quotidienne.py      # code de sortie 1 si une étape a échoué
+    python3 maj_quotidienne.py --reconstruire   # vide puis remplit les tables de match / GPS
 """
 
 import importlib.util
@@ -33,6 +34,15 @@ def _sauvegarder(pfc):
     return sauvegarde_utils.sauvegarder(sb, pfc.DATA_FOLDER, log=log.info)
 
 
+def _alimenter(pfc, reconstruire: bool = False):
+    import alimentation_supabase as A
+    sb = pfc.get_supabase_client()
+    if sb is None:
+        raise RuntimeError("Supabase non configuré (secrets SUPABASE_URL / SUPABASE_SERVICE_KEY)")
+    prep = A.preparer(pfc, log=log.info)
+    return A.ecrire(sb, prep, reconstruire=reconstruire, log=log.info)
+
+
 def main() -> int:
     ici = os.path.dirname(os.path.abspath(__file__))
     os.chdir(ici)
@@ -50,6 +60,8 @@ def main() -> int:
         # Après la sync : copie de data/ (fichiers propres au serveur + données de match) dans
         # Supabase Storage, bucket privé « sauvegardes » (sauvegarde_utils.py).
         ("Sauvegarde Supabase", lambda: _sauvegarder(pfc)),
+        # Tables de match / GPS de Supabase mises en accord avec la plateforme (alimentation_supabase.py)
+        ("Tables Supabase", lambda: _alimenter(pfc, reconstruire="--reconstruire" in sys.argv)),
     ]
     echecs = []
     for nom, fn in etapes:
