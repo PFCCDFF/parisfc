@@ -24,6 +24,9 @@ log = logging.getLogger("maj_quotidienne")
 # runtime found » sans conséquence : on les fait taire.
 os.environ.setdefault("STREAMLIT_LOGGER_LEVEL", "error")
 logging.getLogger("streamlit").setLevel(logging.ERROR)
+# Requêtes HTTP (adresses Supabase / Drive) : pas dans le journal, public tant que le dépôt l'est
+for _bavard in ("httpx", "httpcore", "googleapiclient", "urllib3"):
+    logging.getLogger(_bavard).setLevel(logging.WARNING)
 
 
 def _sauvegarder(pfc):

@@ -376,7 +376,9 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
 
     # Matchs
     en_base = {r["cle"]: r for r in _tout(sb, "matchs", "id,cle,empreinte") if r.get("cle")}
+    erreurs: List[str] = []
     for k, m in prep["matchs"].items():
+      try:
         emp = empreinte(m)
         ligne = {**m["ligne"], "empreinte": emp}
         ancien = en_base.get(k)
@@ -399,6 +401,8 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
         st["matchs_ecrits"] += 1
         st["actions"] += len(evs)
         st["bepro"] += len(bps)
+      except Exception as e:
+        erreurs.append(f"match {k} : {_msg(e)}")
     for k, r in en_base.items():
         if k not in prep["matchs"]:
             _supprimer_enfants(sb, "match_id", r["id"])
@@ -408,6 +412,7 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
     # Séances d'entraînement
     en_base = {r["cle"]: r for r in _tout(sb, "entrainements", "id,cle,empreinte") if r.get("cle")}
     for k, e in prep["entrainements"].items():
+      try:
         emp = empreinte(e)
         ligne = {**e["ligne"], "empreinte": emp}
         ancien = en_base.get(k)
@@ -422,6 +427,8 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
             eid = sb.table("entrainements").insert(ligne).execute().data[0]["id"]
         st["gps"] += _ecrire_gps(sb, e["gps"], {"match_id": None, "entrainement_id": eid}, exist, capteurs)
         st["seances_ecrites"] += 1
+      except Exception as ex:
+        erreurs.append(f"séance {k} : {_msg(ex)}")
     for k, r in en_base.items():
         if k not in prep["entrainements"]:
             _supprimer_enfants(sb, "entrainement_id", r["id"])
@@ -429,4 +436,17 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
             st["seances_supprimees"] += 1
 
     log("Alimentation Supabase : " + ", ".join(f"{k} {v}" for k, v in st.items()))
+    if erreurs:
+        # Seulement les 5 premières, message court (journal public : pas le contenu des lignes)
+        for x in erreurs[:5]:
+            log("Erreur " + x)
+        raise RuntimeError(f"{len(erreurs)} match(s) / séance(s) non écrits")
     return st
+
+
+def _msg(e) -> str:
+    """Message d'erreur sans le détail des lignes (« Failing row contains … »)."""
+    d = getattr(e, "args", [None])[0]
+    if isinstance(d, dict):
+        return f"{d.get('code', '')} {d.get('message', '')}"[:200]
+    return f"{type(e).__name__} : {str(e).split('Failing row')[0][:200]}"
