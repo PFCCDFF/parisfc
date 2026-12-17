@@ -123,6 +123,20 @@ class TestEcrire(unittest.TestCase):
         self.assertEqual((len(sb.db["matchs"]), len(sb.db["evenements_match"]), len(sb.db["evenements_bepro"])), (0, 0, 0))
         self.assertEqual(len(sb.db["sessions_gps"]), 1)          # reste la séance
 
+    def test_echec_partiel_reecrit_la_nuit_suivante(self):
+        sb = _SB()
+        orig = A._ecrire_gps
+        A._ecrire_gps = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("GPS refusé"))
+        try:
+            with self.assertRaises(RuntimeError):
+                A.ecrire(sb, _prep(), reconstruire=True, log=lambda m: None)
+        finally:
+            A._ecrire_gps = orig
+        self.assertTrue(all(r.get("empreinte") is None for r in sb.db["matchs"]))
+        st = A.ecrire(sb, _prep(), log=lambda m: None)
+        self.assertEqual((st["matchs_ecrits"], st["seances_ecrites"]), (1, 1))
+        self.assertEqual(len(sb.db["evenements_match"]), 3)   # pas de doublon
+
     def test_json_ok(self):
         self.assertIsNone(A.json_ok(float("nan")))
         self.assertEqual(A.json_ok({"a": (1, 2.5)}), {"a": [1, 2.5]})

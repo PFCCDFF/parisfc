@@ -380,7 +380,7 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
     for k, m in prep["matchs"].items():
       try:
         emp = empreinte(m)
-        ligne = {**m["ligne"], "empreinte": emp}
+        ligne = {**_sans_vide(m["ligne"]), "empreinte": None}  # posée une fois tout écrit
         ancien = en_base.get(k)
         if ancien and ancien.get("empreinte") == emp:
             st["matchs_inchanges"] += 1
@@ -398,6 +398,7 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
                 "joueuse_id": exist.get(b["joueuse"])} for b in m["bepro"]]
         _inserer(sb, "evenements_bepro", bps)
         st["gps"] += _ecrire_gps(sb, m["gps"], {"match_id": mid, "entrainement_id": None}, exist, capteurs)
+        sb.table("matchs").update({"empreinte": emp}).eq("id", mid).execute()
         st["matchs_ecrits"] += 1
         st["actions"] += len(evs)
         st["bepro"] += len(bps)
@@ -414,7 +415,7 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
     for k, e in prep["entrainements"].items():
       try:
         emp = empreinte(e)
-        ligne = {**e["ligne"], "empreinte": emp}
+        ligne = {**_sans_vide(e["ligne"]), "empreinte": None}
         ancien = en_base.get(k)
         if ancien and ancien.get("empreinte") == emp:
             st["seances_inchangees"] += 1
@@ -426,6 +427,7 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
         else:
             eid = sb.table("entrainements").insert(ligne).execute().data[0]["id"]
         st["gps"] += _ecrire_gps(sb, e["gps"], {"match_id": None, "entrainement_id": eid}, exist, capteurs)
+        sb.table("entrainements").update({"empreinte": emp}).eq("id", eid).execute()
         st["seances_ecrites"] += 1
       except Exception as ex:
         erreurs.append(f"séance {k} : {_msg(ex)}")
@@ -437,16 +439,25 @@ def ecrire(sb, prep: dict, reconstruire: bool = False, log: Callable[[str], None
 
     log("Alimentation Supabase : " + ", ".join(f"{k} {v}" for k, v in st.items()))
     if erreurs:
-        # Seulement les 5 premières, message court (journal public : pas le contenu des lignes)
-        for x in erreurs[:5]:
-            log("Erreur " + x)
+        # Regroupées par message (journal public : jamais le contenu des lignes)
+        groupes: Dict[str, List[str]] = {}
+        for x in erreurs:
+            quoi, msg = x.split(" : ", 1)
+            groupes.setdefault(msg, []).append(quoi)
+        for msg, quois in groupes.items():
+            log(f"Erreur ×{len(quois)} ({', '.join(quois[:3])}{'…' if len(quois) > 3 else ''}) : {msg}")
         raise RuntimeError(f"{len(erreurs)} match(s) / séance(s) non écrits")
     return st
 
 
+def _sans_vide(ligne: dict) -> dict:
+    """Texte vide → NULL (les contraintes de vérification de la base acceptent NULL, pas "")."""
+    return {k: (None if isinstance(v, str) and not v.strip() else v) for k, v in ligne.items()}
+
+
 def _msg(e) -> str:
     """Message d'erreur sans le détail des lignes (« Failing row contains … »)."""
-    d = getattr(e, "args", [None])[0]
-    if isinstance(d, dict):
-        return f"{d.get('code', '')} {d.get('message', '')}"[:200]
-    return f"{type(e).__name__} : {str(e).split('Failing row')[0][:200]}"
+    msg = getattr(e, "message", None)
+    if msg:
+        return f"{getattr(e, 'code', '') or ''} {msg}".strip()[:200]
+    return f"{type(e).__name__} {str(e).split('Failing row')[0].split(chr(39) + 'details')[0][:200]}"
